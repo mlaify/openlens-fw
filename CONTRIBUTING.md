@@ -10,10 +10,10 @@ By participating, you agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 ## Ways to Contribute
 
 - **Report a bug:** open an issue with the
-  [bug report template](.github/ISSUE_TEMPLATE/bug_report.md).
+  [firmware bug form](https://github.com/mlaify/openlens-fw/issues/new?template=bug.yml).
 - **Suggest a feature:** open an issue with the
-  [feature request template](.github/ISSUE_TEMPLATE/feature_request.md). Say which camera and NVR
-  you use; the firmware supports one camera model, and features are judged by what they add to
+  [feature request form](https://github.com/mlaify/openlens-fw/issues/new?template=feature.yml).
+  Say which camera and NVR you use; the firmware supports one camera model, and features are judged by what they add to
   the attack surface as much as by what they do.
 - **Fix something or improve the docs:** open a pull request. For a larger change, open an issue
   first so we can agree on the approach.
