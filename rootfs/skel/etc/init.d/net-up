@@ -10,16 +10,20 @@
 #  - A change waiting for confirmation (camcfg net set made DIR/net-pending): if it fails its
 #    check, the confirmed settings come back now (camcfg net revert) and apply instead. Otherwise
 #    "net-up wait" runs in the background: unless camcfg net confirm (the Network page, or SSH)
-#    removes net-pending within 10 minutes, it reverts and reboots.
+#    removes net-pending within 10 minutes, it reverts and reboots. It waits on the settings this
+#    boot tries, kept in /run/net-trial (camcfg net show's text, 0644; the Network page offers Keep
+#    while they match): settings changed again since (kept, then a new change saved) are not this
+#    trial's, and get their own at the next boot.
 # /run/net-status (0644, nothing secret) says what happened: configured (dhcp, static, none),
 # mode (in use), state (ok, fallback, reverted), reason, pending (0|1).
-# Tests: CAM_STUB_PATH (first on PATH), DATA_DIR, DATA_FAILED, NET_STATUS, NET_DNS, NET_RESOLV,
+# Tests: CAM_STUB_PATH (first on PATH), DATA_DIR, DATA_FAILED, NET_STATUS, NET_TRIAL, NET_DNS, NET_RESOLV,
 # NET_CONFIRM_S, NET_GW_S, NET_CARRIER, NET_WAIT_SPAWN (what starts "wait").
 PATH=${CAM_STUB_PATH:+$CAM_STUB_PATH:}/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 D=${DATA_DIR:-/mnt/nand/cam}
 F=${DATA_FAILED:-/run/data-failed}
 S=${NET_STATUS:-/run/net-status}
+T=${NET_TRIAL:-/run/net-trial}
 N=${NET_DNS:-/run/net-dns}
 R=${NET_RESOLV:-/tmp/resolv.conf}
 WAIT=${NET_CONFIRM_S:-600}
@@ -29,7 +33,14 @@ C=${NET_CARRIER:-/sys/class/net/$IF/carrier}
 
 if [ "$1" = wait ]; then
 	sleep "$WAIT"
-	camcfg -d "$D" net show 2>/dev/null | grep -qx 'pending=1' || exit 0
+	trial=$(cat "$T" 2>/dev/null)
+	rm -f "$T"
+	now=$(camcfg -d "$D" net show 2>/dev/null)
+	printf '%s\n' "$now" | grep -qx 'pending=1' || exit 0
+	if [ "$now" != "$trial" ]; then
+		logger -t net "the network settings changed during the confirmation wait: not reverting (the new ones are tried at the next reboot)"
+		exit 0
+	fi
 	if camcfg -d "$D" net revert >/dev/null 2>&1; then
 		logger -t net "the network change wasn't confirmed within $((WAIT / 60)) minutes: reverted, rebooting"
 		reboot
@@ -128,7 +139,12 @@ fi
 { echo "configured=$conf"; echo "mode=$eff"; echo "state=$state"; echo "reason=$reason"
   echo "pending=$pending"; } > "$S.tmp" && chmod 644 "$S.tmp" && mv -f "$S.tmp" "$S" ||
 	logger -t net "can't write $S"
+rm -f "$T"
 if [ "$pending" = 1 ]; then
+	if ! { camcfg -d "$D" net show > "$T.tmp" 2>/dev/null && chmod 644 "$T.tmp" && mv -f "$T.tmp" "$T"; }; then
+		rm -f "$T.tmp"
+		logger -t net "can't write $T"
+	fi
 	logger -t net "changed network settings in use: confirm within $((WAIT / 60)) minutes (Network page, or camcfg net confirm), or they revert"
 	${NET_WAIT_SPAWN:-"$0"} wait </dev/null >/dev/null 2>&1 &
 fi

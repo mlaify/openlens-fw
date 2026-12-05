@@ -306,6 +306,11 @@ The root console closes at that reboot, so `open` it again before every run.
   userland).
 
 ### 6.5 Release and update a flashed camera (both cameras since 2026-10-24)
+**A branch, start to finish:** `scripts/bench-update.sh [--install] BRANCH` does steps 1–3 below
+for origin/BRANCH in its own worktree (default `../openlens-fw-bench`, so this checkout keeps its
+branch), with the next free version, and with `--install` installs on each camera in turn, asking
+first. Settings (cameras, signing key, stock rootfs, SSH options) in `bench-conf/bench.conf`: see
+the script's header. By hand:
 1. **Version:** every build needs one newer than the installed version (System page, or
    `/etc/cam/version`): `YYYYMMDD.N`. The default is `<UTC date>.0`, which repeats within a day,
    so set it:
@@ -401,7 +406,7 @@ The root console closes at that reboot, so `open` it again before every run.
 | #77 | Motion + ONVIF Events | Done (camera-side works; SSS uses its own detection) |
 | #78 | Time / NTP | Done (ntpc; time zone #137) |
 | #79 | Web UI | Done (#129–#132 and follow-ups) |
-| #80 | Network config | Part 1 built (2026-10-28, PR net-config): `camcfg net`, boot-time `net-up` (ARP checks, DHCP fallback, 10-minute confirm), ONVIF reports static. Part 2: the web UI's Network page. Bench on cam #1 left |
+| #80 | Network config | Part 1 built (2026-10-28, PR net-config): `camcfg net`, boot-time `net-up` (ARP checks, DHCP fallback, 10-minute confirm), ONVIF reports static. Part 2 (2026-12-05, PR network-page): the web UI's Network page (Keep, Go back, Reboot, Cancel), `/run/net-trial`. Bench on cam #1 left |
 | #104 | Signed updates | Done: camupdate over SSH and from the web UI, verified on cam #1 (20261024.1, .2) |
 | #117 | Two-way audio | Code done; the owner says these cameras don't support talk |
 | #123 | 90° rotation | Open (mirror/flip done) |

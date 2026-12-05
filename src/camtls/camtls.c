@@ -20,6 +20,7 @@
  * Exit 3 means "renew and restart me" (camtls-run, root, runs camcfg tls renew): eth0's IPv4
  * (checked at start and every 60 s) differs from the certificate's IP SAN, or the certificate
  * ends within 30 days (at start and hourly; not while the clock is unset, before BUILD_EPOCH).
+ * check also says renew for a leaf whose subject isn't LEAF_CN's (#202): camtls-run renews it.
  *
  * TLS: server only; 1.2 and 1.3; TLS 1.3 ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM and TLS 1.2
  * ECDHE-ECDSA with the same three, in that order (the Cortex-A7 has no AES instructions; TLS 1.2
@@ -137,6 +138,10 @@
 #define TICKET_LIFETIME_S 86400        /* ticket key rotation and ticket lifetime */
 #define CA_DAYS 3653                   /* 10 years */
 #define LEAF_DAYS 397                  /* Apple's limit for locally trusted roots is 398 */
+/* The leaf's subject is "CN=camera <IP>", never the bare IP: with no DNS SAN, OpenSSL checks a
+ * hostname-like CN (and "192.0.2.159" is one) against the CA's DNS constraint (DNS:invalid) and
+ * refuses the chain, "permitted subtree violation" (#202). A leaf with any other subject renews. */
+#define LEAF_CN "camera "
 /* NET_BASE/NET_MASK: CAM_NET, the camera subnet and our name constraint (src/camnet.h) */
 
 #define LOG(...) (fputs("camtls: ", stderr), fprintf(stderr, __VA_ARGS__))
@@ -280,6 +285,15 @@ static void crt_sans(const mbedtls_x509_crt *crt, uint32_t *ip, int *nip, int *n
 			(*nother)++;
 		mbedtls_x509_free_subject_alt_name(&san);
 	}
+}
+
+/* The leaf's subject is exactly one CN, LEAF_CN followed by ipstr */
+static int leaf_subject_ok(const mbedtls_x509_crt *crt, const char *ipstr)
+{
+	const mbedtls_x509_name *n = &crt->subject;
+	size_t pl = sizeof LEAF_CN - 1, il = strlen(ipstr);
+	return n->oid.p && !n->next && !MBEDTLS_OID_CMP(MBEDTLS_OID_AT_CN, &n->oid) && n->val.len == pl + il &&
+	       !memcmp(n->val.p, LEAF_CN, pl) && !memcmp(n->val.p + pl, ipstr, il);
 }
 
 /* eth0's IPv4 address (host order): 0, or -1 if it has none (DHCP not done) */
@@ -1087,7 +1101,7 @@ static int helper_issue(const char *cadir, const char *ipstr, const char *dir)
 	mbedtls_x509write_cert w;
 	mbedtls_x509write_crt_init(&w);
 	int rc = 1, reused = 0;
-	char path[512], cn[32], fp8[16], t0[16], t1[16], iso[32], fp[65], dn[96];
+	char path[512], cn[48], fp8[16], t0[16], t1[16], iso[32], fp[65], dn[96];
 	const char *why;
 	if (rng_init()) goto out;
 	if (load_ca(cadir, &ca, &why)) { LOG("%s: %s\n", cadir, why); goto out; }
@@ -1126,7 +1140,7 @@ static int helper_issue(const char *cadir, const char *ipstr, const char *dir)
 	long long nb = not_before(), na = nb + LEAF_DAYS * 86400LL;
 	fmt_time(nb, 0, t0, sizeof t0);
 	fmt_time(na, 0, t1, sizeof t1);
-	snprintf(cn, sizeof cn, "CN=%s", ipstr);
+	snprintf(cn, sizeof cn, "CN=" LEAF_CN "%s", ipstr);
 	unsigned char ipb[4] = { (unsigned char)(ip >> 24), (unsigned char)(ip >> 16), (unsigned char)(ip >> 8), (unsigned char)ip };
 	mbedtls_x509_san_list san = { 0 };
 	san.node.type = MBEDTLS_X509_SAN_IP_ADDRESS;
@@ -1211,6 +1225,7 @@ static int helper_check(const char *dir, const char *ipstr)
 	if (ipstr && ip != want) { printf("renew ip san=%s want=%s\n", s1, ipstr); goto out; }
 	if (now >= BUILD_EPOCH && now < nb) { printf("renew not-yet-valid san=%s\n", s1); goto out; }
 	if (now >= BUILD_EPOCH && end - now < RENEW_BEFORE_S) { printf("renew expiring not_after=%s\n", na); goto out; }
+	if (!leaf_subject_ok(&srv, s1)) { printf("renew subject san=%s\n", s1); goto out; }
 	mbedtls_sha256(ca.raw.p, ca.raw.len, d, 0);
 	hex(d, sizeof d, cafp);
 	mbedtls_sha256(srv.raw.p, srv.raw.len, d, 0);

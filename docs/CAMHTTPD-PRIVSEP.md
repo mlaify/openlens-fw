@@ -62,6 +62,7 @@ The worker never holds a password, an HA1, a recovery hash or the Digest nonce s
   | `set KEY VALUE` | operator; `time.*` admin | `camcfg -d DIR set KEY VALUE` |
   | `user add/passwd/role/del NAME [ROLE]` + stdin | admin | `camcfg -d DIR user …` |
   | `sshkey list/add/del [FP]` + stdin | admin | `camcfg -d DIR sshkey …` |
+  | `net show/set/confirm/revert` + mode, address, gateway, dns, hostname | admin | `camcfg -d DIR net ACTION`, with `KEY=VALUE` for each value given (set needs a mode; the others take none) (#80) |
   | `settime SECS USEC` | admin | `settimeofday`, then the replay floor as today |
   | `reboot` | admin | `sync`, `reboot` |
   | `upd-check` | admin | opens `/run/fw/upload.camfw` with `O_NOFOLLOW`; regular file, ≤ 5 MiB; runs `camupdate --check -` with it as stdin |

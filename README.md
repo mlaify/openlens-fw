@@ -64,7 +64,8 @@ Details and the current release: `docs/RESUME.md` §2. What's next: `docs/RESUME
   `extract-kernel-dtb.py` (unpack stock mtd1: kernel Image, DTB→DTS, trailing blobs),
   `ghidra-run.sh` (headless decompile), `cam-claim.py` (the first claim, `--backup`/`--restore`)
   and `cam-recover.py` (unlock a camera whose DATA failed: a signed restore or erase,
-  docs/PLAN-DATA-LOCK.md).
+  docs/PLAN-DATA-LOCK.md), `bench-update.sh` (build a branch as a signed release in its own
+  worktree and install it on the builder's cameras one at a time, docs/RESUME.md §6.5).
 - `tools/ghidra/` — Ghidra headless scripts used for the static analysis (see its README).
 - `docs/DELIVERY.md` / `docs/IMAGE-PACKAGING.md` — clipless install paths and how to package the
   kernel+rootfs to fit stock mtd1/mtd2 (`bootm by_header`, load 0x20008000). Written for the

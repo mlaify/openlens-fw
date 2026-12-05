@@ -9,7 +9,7 @@
 # HTTPS-only (until then camhttpd serves /setup on plain HTTP, the claim fallback).
 # Each start: the camera's CA and server certificate on DATA (camcfg tls init: first start only),
 # renewed (camcfg tls renew, the key kept) when camtls check says so: eth0's address isn't the
-# certificate's, or it ends within 30 days. Then the public files (/run/camtls/ca.crt, info), then
+# certificate's, it ends within 30 days, or its subject is the bare IP (made before #202). Then the public files (/run/camtls/ca.crt, info), then
 # camtls. camtls exits (3) when the address changes or the end nears, and the next start renews.
 # own PATH: init gives one, but a shell may not include /usr/sbin
 PATH=/usr/sbin:/usr/bin:/sbin:/bin

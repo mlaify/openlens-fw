@@ -56,7 +56,9 @@ squashfs-xz, booted with `root=/dev/mtdblock2 rootfstype=squashfs init=/linuxrc`
    - **A change waiting for confirmation** (`net-pending` on DATA):
      - if its static check fails, the confirmed settings come back at once;
      - otherwise `net-up wait` reverts and reboots after 10 minutes unless `camcfg net confirm`
-       runs first.
+       (the web UI's Network page: Keep) runs first. The settings on trial are kept in
+       `/run/net-trial` (camcfg net show's text, 0644): the Network page offers Keep while they
+       match, and `net-up wait` only reverts them, not settings changed again since.
    - `/run/net-status` (0644) records the outcome: configured, mode, state, reason and pending.
      camhttpd's ONVIF GetNetworkInterfaces reads it, to say Manual or DHCP.
 7. `inittab` respawns the services below. These are the **only listeners**; the stock kernel has no

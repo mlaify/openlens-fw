@@ -185,6 +185,9 @@ def main():
     for f, mode in (("ca.key", 0o600), ("server.key", 0o600), ("ca.crt", 0o644), ("server.crt", 0o644)):
         check(os.stat(os.path.join(D, f)).st_mode & 0o777 == mode, "%s is %o" % (f, mode))
     ca, key, crt = D + "/ca.crt", D + "/server.key", D + "/server.crt"
+    r = openssl("x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", crt)
+    check(r.stdout.strip() == "subject=CN=camera 192.0.2.159",
+          "the leaf's subject is CN=camera IP, not a hostname-like CN (#202): " + r.stdout.strip())
 
     # ---- the helpers --------------------------------------------------------------------
     rc, out, _ = camtls("check", D)
@@ -236,6 +239,27 @@ def main():
     rc, out, _ = camtls("check", r2, "192.0.2.160")
     check(rc == 0 and out.startswith("ok san=192.0.2.160 "), "re-issued for the new address: " + out)
 
+    # ---- a leaf from before #202 (CN=<IP>): OpenSSL refuses it, check renews it -------------
+    o = D + "-oldcn"
+    shutil.copytree(D, o)
+    open(o + "/ext.cnf", "w").write("[v3]\nsubjectAltName=IP:192.0.2.159\nbasicConstraints=CA:FALSE\n"
+                                    "keyUsage=critical,digitalSignature\nextendedKeyUsage=critical,serverAuth\n")
+    openssl("req", "-new", "-key", o + "/server.key", "-subj", "/CN=192.0.2.159", "-out", o + "/x.csr")
+    x = openssl("x509", "-req", "-in", o + "/x.csr", "-CA", o + "/ca.crt", "-CAkey", o + "/ca.key",
+                "-set_serial", "9", "-days", "30", "-extfile", o + "/ext.cnf", "-extensions", "v3",
+                "-out", o + "/server.crt")
+    r = openssl("verify", "-CAfile", o + "/ca.crt", o + "/server.crt")
+    check(x.returncode == 0 and r.returncode != 0 and "permitted subtree violation" in r.stdout + r.stderr,
+          "openssl verify refuses a leaf with CN=<IP> (the #202 bug): " + (r.stdout + r.stderr).strip()[-60:])
+    rc, out, _ = camtls("check", o, "192.0.2.159")
+    check(rc == 1 and out == "renew subject san=192.0.2.159", "check renews a CN=<IP> leaf: " + out)
+    rc, out, _ = camtls("issue", o, "192.0.2.159", o)
+    check(rc == 0 and out.endswith("key=reused"), "renewing it keeps server.key: " + out)
+    rc, out, _ = camtls("check", o, "192.0.2.159")
+    r = openssl("verify", "-CAfile", o + "/ca.crt", o + "/server.crt")
+    check(rc == 0 and out.startswith("ok ") and r.returncode == 0,
+          "the renewed leaf: check ok, openssl verify ok: %s / %s" % (out, r.stdout.strip()))
+
     # ---- the CA's O: openlens-fw; a CA made before the rename still issues ----------------
     r = openssl("x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", D + "/ca.crt")
     check(re.fullmatch(r"subject=O=openlens-fw,CN=camera CA [0-9a-f]{8}", r.stdout.strip()) is not None,
@@ -267,7 +291,8 @@ def main():
         open(w + "/ext.cnf", "w").write("[v3]\nsubjectAltName=%s\nbasicConstraints=CA:FALSE\n"
                                          "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n" % san)
         openssl("ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", k)
-        openssl("req", "-new", "-key", k, "-subj", "/CN=" + san.split(":", 1)[1], "-out", w + "/x.csr")
+        # a CN that isn't hostname-like, so only the SAN can be what OpenSSL refuses
+        openssl("req", "-new", "-key", k, "-subj", "/CN=camera " + san.split(":", 1)[1], "-out", w + "/x.csr")
         x = openssl("x509", "-req", "-in", w + "/x.csr", "-CA", ca, "-CAkey", D + "/ca.key", "-set_serial", "7",
                     "-days", "30", "-extfile", w + "/ext.cnf", "-extensions", "v3", "-out", c)
         r = openssl("verify", "-CAfile", ca, c)
