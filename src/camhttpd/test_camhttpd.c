@@ -295,6 +295,64 @@ static int fake_claim(const char *const *args, const char *in, char *out, size_t
 	return 0;
 }
 
+/* Stands in for "camcfg net show|set|confirm|revert" (#80): the saved settings, the confirmed
+ * ones and whether a change waits; camcfg's own messages, its no-dns warning on "stderr" first. */
+struct fnet { char mode[8], address[24], gateway[16], dns[48], hostname[64]; };
+static struct fnet fnet_cur, fnet_conf;
+static int fnet_pending;
+static void fnet_show(char *out, size_t cap)
+{
+	char a[24], dns[48];
+	snprintf(a, sizeof a, "%.*s", (int)strcspn(fnet_cur.address, "/"), fnet_cur.address);
+	snprintf(dns, sizeof dns, "%s", fnet_cur.dns);
+	for (char *c = dns; *c; c++)
+		if (*c == ',') *c = ' ';
+	snprintf(out, cap, "mode=%s\naddress=%s\nnetmask=%s\ngateway=%s\ndns=%s\nhostname=%s\npending=%d\n",
+		 *fnet_cur.mode ? fnet_cur.mode : "dhcp", a, *a ? "255.255.255.0" : "", fnet_cur.gateway, dns,
+		 fnet_cur.hostname, fnet_pending);
+}
+static int fake_net(const char *const *args, char *out, size_t cap)
+{
+	if (!strcmp(args[1], "show")) { fnet_show(out, cap); return 0; }
+	if (!strcmp(args[1], "confirm")) { fnet_pending = 0; snprintf(out, cap, "confirmed\n"); return 0; }
+	if (!strcmp(args[1], "revert")) {
+		if (!fnet_pending) { snprintf(out, cap, "camcfg: no change waits for confirmation\n"); return 1; }
+		fnet_cur = fnet_conf;
+		fnet_pending = 0;
+		snprintf(out, cap, "reverted: the confirmed settings apply at the next reboot\n");
+		return 0;
+	}
+	struct fnet n = { "", "", "", "", "" };
+	for (int i = 2; args[i]; i++) {
+		const char *v = strchr(args[i], '=') + 1;
+		size_t k = (size_t)(v - args[i]);
+		if (!strncmp(args[i], "mode=", k)) snprintf(n.mode, sizeof n.mode, "%s", v);
+		else if (!strncmp(args[i], "address=", k)) snprintf(n.address, sizeof n.address, "%s", v);
+		else if (!strncmp(args[i], "gateway=", k)) snprintf(n.gateway, sizeof n.gateway, "%s", v);
+		else if (!strncmp(args[i], "dns=", k)) snprintf(n.dns, sizeof n.dns, "%s", v);
+		else if (!strncmp(args[i], "hostname=", k)) snprintf(n.hostname, sizeof n.hostname, "%s", v);
+	}
+	if (!strcmp(n.mode, "static") && strncmp(n.address, "192.0.2.", 8)) {
+		snprintf(out, cap, "camcfg: address: must be in 192.0.2.0/24 <the CA's>\n");
+		return 1;
+	}
+	const struct fnet *c = fnet_pending ? &fnet_conf : &fnet_cur;
+	if (!memcmp(&n, c, sizeof n)) {
+		fnet_cur = n;
+		snprintf(out, cap, fnet_pending ? "back to the confirmed settings: nothing waits for confirmation\n" :
+						  "unchanged\n");
+		fnet_pending = 0;
+		return 0;
+	}
+	if (!fnet_pending) fnet_conf = fnet_cur;
+	fnet_cur = n;
+	fnet_pending = 1;
+	snprintf(out, cap, "%ssaved: applies at the next reboot; confirm within 10 minutes of it (camcfg net confirm), "
+		 "or the camera goes back to the confirmed settings\n",
+		 !strcmp(n.mode, "static") && !*n.dns ? "camcfg: no dns: NTP server names won't resolve\n" : "");
+	return 0;
+}
+
 static int fake_exec(const char *dir, const char *const *args, const char *in, char *out, size_t cap)
 {
 	static char rows[40][300];
@@ -308,6 +366,7 @@ static int fake_exec(const char *dir, const char *const *args, const char *in, c
 	*out = 0;
 	if (exec_fail) { snprintf(out, cap, "camcfg: <b>refused</b> & logged\n"); return 1; }
 	if (!strcmp(args[0], "claim") || !strcmp(args[0], "recover")) return fake_claim(args, in, out, cap);
+	if (!strcmp(args[0], "net")) return fake_net(args, out, cap);
 	if (!strcmp(args[0], "sshkey")) {
 		if (!strcmp(args[1], "list"))
 			for (int i = 0; i < nfake_keys; i++)
@@ -2613,11 +2672,11 @@ static void test_ui(const char *dir)
 
 	/* every page for every role */
 	static const char *const paths[] = { "/ui/", "/ui/image", "/ui/osd", "/ui/streams", "/ui/motion", "/ui/time",
-					     "/ui/users", "/ui/ssh", "/ui/system" };
+					     "/ui/network", "/ui/users", "/ui/ssh", "/ui/system" };
 	static const struct { const char *u, *pw; int pages; } who[] = { { "view", V_PW, 1 }, { "op", O_PW, 5 },
-									  { "admin", A_PW, 9 } };
+									  { "admin", A_PW, 10 } };
 	for (int w = 0; w < 3; w++)
-		for (int p = 0; p < 9; p++) {
+		for (int p = 0; p < 10; p++) {
 			r = ui_get(paths[p], who[w].u, who[w].pw);
 			snprintf(b, sizeof b, "%s GET %s", who[w].u, paths[p]);
 			expect(b, r, p < who[w].pages ? "200 OK" : "403 Forbidden");
@@ -3252,6 +3311,119 @@ static void test_ui(const char *dir)
 	expect("no keys: SSH is off", ui_get("/ui/ssh", "admin", A_PW), "nobody can log in over SSH");
 	expect("operator: no SSH page", ui_post("/ui/ssh", "op", O_PW, "do=add&key=x"), "403");
 
+	/* Network (#80 part 2): the form; a saved change and its reboot; the trial and Keep; cancel and
+	 * go back; camcfg's refusals */
+	{
+		char nst[600], ntr[600], show[600];
+		snprintf(nst, sizeof nst, "%s/net-status", dir);
+		snprintf(ntr, sizeof ntr, "%s/net-trial", dir);
+		net_status_path = nst;
+		net_trial_path = ntr;
+		write_file(nst, "configured=dhcp\nmode=dhcp\nstate=ok\nreason=\npending=0\n");
+		unlink(ntr);
+		r = ui_get("/ui/network", "admin", A_PW);
+		expect("network page: the form", r, "name=\"address\"");
+		expect("... DHCP in use", r, "<th>Settings in use</th><td>DHCP</td>");
+		expect("... DHCP selected", r, "<option value=\"dhcp\" selected>DHCP</option>");
+		expect("... the address in use", r, "<th>Address</th><td>192.0.2.10/24");
+		absent("... nothing waits", r, ">Keep</button>");
+		absent("... nor a saved change", r, "A network change is saved");
+		expect("operator: no Network page", ui_post("/ui/network", "op", O_PW, "mode=dhcp"), "403");
+		exec_log[0] = 0;
+		r = ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=192.0.2.1&dns=%s&hostname=cam1",
+			    urlenc("192.0.2.159/24"), urlenc("192.0.2.1, 1.1.1.1"));
+		expect("save a static address", r, "Saved. It applies when the camera reboots");
+		check("... camcfg net set with every value, the DNS list without spaces",
+		      strstr(exec_log, "net set mode=static address=192.0.2.159/24 gateway=192.0.2.1 dns=192.0.2.1,1.1.1.1 "
+					 "hostname=cam1;") != NULL);
+		r = ui_get("/ui/network", "admin", A_PW);
+		expect("... then: the saved change", r, "A network change is saved");
+		expect("... the form shows the saved values", r, "value=\"192.0.2.159/24\"");
+		expect("... static selected", r, "<option value=\"static\" selected>Static</option>");
+		absent("... no Keep before the reboot", r, ">Keep</button>");
+		expect("Keep before the reboot: refused", ui_post("/ui/network", "admin", A_PW, "do=keep"),
+		       "No network change is on trial.");
+		check("... not confirmed", fnet_pending);
+		expect("reboot without the box", ui_post("/ui/network", "admin", A_PW, "do=reboot"), "Tick the box");
+		check("... no reboot", !reboot_at);
+		r = ui_post("/ui/network", "admin", A_PW, "do=reboot&confirm=1");
+		expect("reboot for the change", r, "Rebooting with the new network settings");
+		check("... asked", reboot_at != 0);
+		reboot_at = 0;
+		/* the next boot: net-up tries the change and keeps it in net-trial */
+		fnet_show(show, sizeof show);
+		write_file(ntr, show);
+		write_file(nst, "configured=static\nmode=static\nstate=ok\nreason=\npending=1\n");
+		write_file(uptime_path, "120.5 100.0\n");
+		r = ui_get("/ui/network", "admin", A_PW);
+		expect("on trial: Keep", r, ">Keep</button>");
+		expect("... the minutes left", r, "within about 8 minutes");
+		expect("... static in use", r, "<th>Settings in use</th><td>static</td>");
+		absent("... no form while on trial", r, "name=\"address\"");
+		expect("a change while on trial: refused", ui_post("/ui/network", "admin", A_PW, "mode=dhcp"),
+		       "Keep the settings on trial, or go back, first.");
+		expect("... and no reboot for it", ui_post("/ui/network", "admin", A_PW, "do=reboot&confirm=1"),
+		       "No saved network change waits");
+		exec_log[0] = 0;
+		r = ui_post("/ui/network", "admin", A_PW, "do=keep");
+		expect("Keep", r, "Kept: these network settings stay.");
+		check("... camcfg net confirm", strstr(exec_log, "net confirm;") != NULL && !fnet_pending);
+		r = ui_get("/ui/network", "admin", A_PW);
+		absent("... then no Keep", r, ">Keep</button>");
+		expect("... and the form", r, "name=\"address\"");
+		/* another change in the same boot: saved for the next one, not this boot's trial */
+		exec_log[0] = 0;
+		r = ui_post("/ui/network", "admin", A_PW, "mode=dhcp&address=%s&gateway=192.0.2.1", urlenc("192.0.2.159/24"));
+		expect("back to DHCP: saved", r, "Saved.");
+		check("... no address or gateway sent for DHCP", strstr(exec_log, "net set mode=dhcp;") != NULL);
+		r = ui_get("/ui/network", "admin", A_PW);
+		expect("... a saved change", r, "A network change is saved");
+		absent("... not on trial (net-trial holds this boot's)", r, ">Keep</button>");
+		r = ui_post("/ui/network", "admin", A_PW, "do=revert");
+		expect("cancel a saved change", r, "The change is cancelled");
+		check("... no reboot, nothing waits", !reboot_at && !fnet_pending);
+		/* a trial gone back from */
+		ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=192.0.2.1&dns=192.0.2.1",
+			urlenc("192.0.2.160/24"));
+		fnet_show(show, sizeof show);
+		write_file(ntr, show);
+		r = ui_post("/ui/network", "admin", A_PW, "do=revert");
+		expect("go back from a trial", r, "Going back to the previous settings");
+		check("... reboots", reboot_at != 0 && !fnet_pending);
+		reboot_at = 0;
+		expect("revert with nothing waiting", ui_post("/ui/network", "admin", A_PW, "do=revert"),
+		       "No network change waits.");
+		expect("an unknown action", ui_post("/ui/network", "admin", A_PW, "do=rm"), "Unknown action.");
+		expect("a bad mode", ui_post("/ui/network", "admin", A_PW, "mode=auto"), "Address: DHCP or Static.");
+		/* camcfg's refusal, escaped; its no-dns warning */
+		r = ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=10.1.1.1", urlenc("10.1.1.5/24"));
+		expect("camcfg refuses: its message, escaped", r, "Not saved: address: must be in 192.0.2.0/24 &lt;the CA");
+		check("... nothing waits", !fnet_pending);
+		r = ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=192.0.2.1", urlenc("192.0.2.159/24"));
+		expect("static without DNS: saved, with the warning", r, "No DNS servers: NTP server names won");
+		ui_post("/ui/network", "admin", A_PW, "do=revert");
+		char longh[70];
+		memset(longh, 'a', 64);
+		longh[64] = 0;
+		expect("a monitor refusal: its field", ui_post("/ui/network", "admin", A_PW, "mode=dhcp&hostname=%s", longh),
+		       "Not saved: hostname is too long");
+		/* this boot's outcome */
+		write_file(nst, "configured=static\nmode=dhcp\nstate=fallback\nreason=the gateway 192.0.2.1 didn't answer "
+				"within 60 s\npending=0\n");
+		expect("a fallback at boot: why", ui_get("/ui/network", "admin", A_PW),
+		       "The static settings failed at this boot (the gateway 192.0.2.1 didn&#39;t answer");
+		expect("Status: the address from DHCP", ui_get("/ui/", "admin", A_PW), "The address is from DHCP");
+		write_file(nst, "configured=static\nmode=static\nstate=ok\nreason=\npending=0\n");
+		expect("Status: a static address", ui_get("/ui/", "admin", A_PW), "The address is static");
+		unlink(nst);
+		unlink(ntr);
+		unlink(uptime_path);
+		net_status_path = "/run/net-status";
+		net_trial_path = "/run/net-trial";
+		memset(&fnet_cur, 0, sizeof fnet_cur);
+		fnet_pending = 0;
+	}
+
 	/* System */
 	r = ui_get("/ui/system", "admin", A_PW);
 	expect("system page: the reboot note (we run from flash now)", r, "The camera is back in about a minute.");
@@ -3326,6 +3498,26 @@ static void test_ui(const char *dir)
 		expect("real camcfg: a DSA key refused with its reason", r, "key type: ssh-ed25519");
 		r = ui_post("/ui/ssh", "admin", A_PW, "do=del&n=1&fp=%s", urlenc("SHA256:mKqU+0K8OhKmA8bBQi9Rz0Q5l7/g160hIP+rJYSTNj4"));
 		expect("real camcfg: delete the key", r, "Key deleted.");
+		/* the Network form (#80): camcfg net's argv and rules */
+		char nst2[600];
+		snprintf(nst2, sizeof nst2, "%s/net-status-real", dir);
+		net_status_path = nst2;
+		net_trial_path = nst2;                          /* no trial: the same file never matches show */
+		r = ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=192.0.2.1&dns=%s&hostname=cam1",
+			    urlenc("192.0.2.159/24"), urlenc("192.0.2.1, 1.1.1.1"));
+		expect("real camcfg: a static address saved", r, "Saved. It applies when the camera reboots");
+		r = ui_get("/ui/network", "admin", A_PW);
+		expect("... shown as the saved change", r, "A network change is saved");
+		expect("... with its address", r, "value=\"192.0.2.159/24\"");
+		expect("... and its DNS list", r, "value=\"192.0.2.1,1.1.1.1\"");
+		r = ui_post("/ui/network", "admin", A_PW, "mode=static&address=%s&gateway=10.1.1.1", urlenc("10.1.1.5/24"));
+		expect("real camcfg: an address outside CAM_NET refused, its reason", r,
+		       "Not saved: address: must be in 192.0.2.0/24");
+		r = ui_post("/ui/network", "admin", A_PW, "do=revert");
+		expect("real camcfg: the change cancelled", r, "The change is cancelled");
+		expect("... DHCP again", ui_get("/ui/network", "admin", A_PW), "<option value=\"dhcp\" selected>");
+		net_status_path = "/run/net-status";
+		net_trial_path = "/run/net-trial";
 		snprintf(path, sizeof path, "%s/ssh/authorized_keys", dir);
 		unlink(path);
 		snprintf(path, sizeof path, "%s/ssh", dir);
@@ -5451,12 +5643,13 @@ static void test_monitor(const char *dir)
 	const char *saved_dir = upd_dir;
 	upd_dir = p;
 	snprintf(now_s, sizeof now_s, "%lld", (long long)time(NULL));
-	struct { int op, nf; const char *f[4]; int need; const char *what; } t[] = {
+	struct { int op, nf; const char *f[6]; int need; const char *what; } t[] = {
 		{ MON_SET, 2, { "image.brightness", "51" }, L_OPERATOR, "set image.brightness" },
 		{ MON_SET, 2, { "time.ntp", "pool.example" }, L_ADMIN, "set time.ntp" },
 		{ MON_SET, 2, { "time.tz", "UTC0" }, L_ADMIN, "set time.tz" },
 		{ MON_USER, 4, { "del", "nosuchuser", "", "" }, L_ADMIN, "user" },
 		{ MON_SSHKEY, 2, { "list", "" }, L_ADMIN, "sshkey" },
+		{ MON_NET, 6, { "show", "", "", "", "", "" }, L_ADMIN, "net" },
 		{ MON_SETTIME, 2, { now_s, "0" }, L_ADMIN, "settime" },
 		{ MON_REBOOT, 0, { NULL }, L_ADMIN, "reboot" },
 		{ MON_UPD_BEGIN, 0, { NULL }, L_ADMIN, "upd-begin" },
@@ -5474,6 +5667,22 @@ static void test_monitor(const char *dir)
 	}
 	check("... the allowed ones ran (settime, reboot)", set_calls == sc + 1 && reboots == rb + 1);
 	seen_floor = floor0;
+
+	/* net (#80): the op's shape; camcfg net with only the values given */
+	{
+		uint64_t gn = grant_issue(L_ADMIN, "admin", pa);
+		static const char *const badnet[][6] = { { "set", "", "", "", "", "" }, { "show", "dhcp", "", "", "", "" },
+							 { "confirm", "", "", "", "", "x" }, { "rm", "", "", "", "", "" } };
+		int okb = 1;
+		for (size_t i = 0; i < sizeof badnet / sizeof badnet[0]; i++) okb &= mreq(MON_NET, gn, 6, badnet[i], NULL) == 1;
+		check("net: a bad action, values where none go, a set without a mode: refused (1)", okb);
+		exec_log[0] = 0;
+		st = mreq(MON_NET, gn, 6, (const char *const[]){ "set", "static", "192.0.2.5/24", "192.0.2.1", "", "" }, NULL);
+		check("net set: camcfg net set with the values given only",
+		      st == 0 && strstr(exec_log, "net set mode=static address=192.0.2.5/24 gateway=192.0.2.1;") != NULL);
+		memset(&fnet_cur, 0, sizeof fnet_cur);
+		fnet_pending = 0;
+	}
 
 	/* grants: none, forged, on an op that takes none */
 	const char *setf[2] = { "image.brightness", "52" };
@@ -5676,7 +5885,7 @@ static void test_monitor(const char *dir)
 	srand(4242);
 	for (int it = 0; it < 30000; it++) {
 		uint32_t op = (uint32_t)(rand() % (MON_NOPS + 2));
-		const char *ff[MON_NF] = { "192.0.2.50", "GET", "/", "", "" };
+		const char *ff[MON_NF] = { "192.0.2.50", "GET", "/", "", "", "" };
 		int nf = op < MON_NOPS ? mon_ops[op].nf : rand() % 6;
 		n = mframe(big, op, rand() % 4 ? 0 : (uint64_t)rand() << 32 | (uint64_t)rand(), nf, ff);
 		int muts = rand() % 4;

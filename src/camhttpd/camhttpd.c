@@ -508,7 +508,7 @@ static int xattr(const char *tag, const char *end, const char *name, char *out, 
  * the monitor for these; every privileged one carries the grant its request's login got. */
 enum { MON_AUTH = 1, MON_SET, MON_USER, MON_SSHKEY, MON_SETTIME, MON_REBOOT, MON_UPD_BEGIN, MON_UPD_CHECK,
        MON_UPD_INSTALL, MON_CLAIM, MON_RECOVER, MON_CONF, MON_USERS, MON_BK_EXPORT, MON_BK_RESTORE, MON_BK_SETUP,
-       MON_UNLOCK_CH, MON_UNLOCK, MON_NOPS };
+       MON_UNLOCK_CH, MON_UNLOCK, MON_NET, MON_NOPS };
 #define MON_MSG (16 * 1024)            /* a message, either way, at most */
 /* Reply statuses besides camcfg's exit status (0, 1, ...) and -1 (it couldn't run, or failed): */
 #define MON_DENIED (-2)                /* unknown op; a grant missing, expired, used up or too low */
@@ -4879,6 +4879,7 @@ static void page_status(struct ui *u), page_image(struct ui *u), post_image(stru
 	    page_osd(struct ui *u), post_osd(struct ui *u),
 	    page_streams(struct ui *u), post_streams(struct ui *u), page_motion(struct ui *u),
 	    post_motion(struct ui *u), page_time(struct ui *u), post_time(struct ui *u),
+	    page_network(struct ui *u), post_network(struct ui *u),
 	    page_users(struct ui *u), post_users(struct ui *u), page_ssh(struct ui *u), post_ssh(struct ui *u),
 	    page_system(struct ui *u), post_system(struct ui *u);
 
@@ -4894,6 +4895,7 @@ static const struct page {
 	{ "/ui/streams", "Streams", L_OPERATOR, 0, page_streams, post_streams },
 	{ "/ui/motion", "Motion &amp; audio", L_OPERATOR, 1, page_motion, post_motion },
 	{ "/ui/time", "Time", L_ADMIN, 0, page_time, post_time },
+	{ "/ui/network", "Network", L_ADMIN, 0, page_network, post_network },
 	{ "/ui/users", "Users", L_ADMIN, 0, page_users, post_users },
 	{ "/ui/ssh", "SSH keys", L_ADMIN, 0, page_ssh, post_ssh },
 	{ "/ui/system", "System", L_ADMIN, 0, page_system, post_system },
@@ -4973,14 +4975,54 @@ static void fw_version(char *v, size_t cap)
 		snprintf(v, cap, "%s", FW_VERSION);
 }
 
+/* The address, gateway and DNS in use, as table rows (Status, Network); eth0's MAC for the caller */
+static const uint8_t *net_now_rows(void)
+{
+	static uint8_t mac[6];
+	char v[200], a[INET_ADDRSTRLEN], m[INET_ADDRSTRLEN], line[256];
+	struct in_addr ip, mask;
+	int mtu, prefix = 0;
+	FILE *f;
+	if_info(mac, &ip, &mask, &mtu);
+	for (uint32_t x = ntohl(mask.s_addr); x & 0x80000000u; x <<= 1) prefix++;
+	inet_ntop(AF_INET, &ip, a, sizeof a);
+	inet_ntop(AF_INET, &mask, m, sizeof m);
+	snprintf(v, sizeof v, "%s/%d (netmask %s) on %s", a, prefix, m, ifname);
+	row("Address", v);
+	snprintf(v, sizeof v, "none");
+	if ((f = fopen(route_path, "r"))) {                /* the default route on our interface */
+		char ifn[IFNAMSIZ + 1];
+		unsigned long dst, gw;
+		unsigned fl;
+		while (fgets(line, sizeof line, f))
+			if (sscanf(line, "%16s %lx %lx %x", ifn, &dst, &gw, &fl) == 4 && !strcmp(ifn, ifname) && !dst &&
+			    (fl & 2)) {
+				struct in_addr g = { (in_addr_t)gw };     /* /proc prints it in network order */
+				inet_ntop(AF_INET, &g, v, sizeof v);
+				break;
+			}
+		fclose(f);
+	}
+	row("Gateway", v);
+	*v = 0;
+	if ((f = fopen(resolv_path, "r"))) {
+		char ns[64];
+		for (int k = 0; k < 3 && fgets(line, sizeof line, f);)
+			if (sscanf(line, "nameserver %63s", ns) == 1 && strspn(ns, "0123456789abcdefABCDEF.:") == strlen(ns))
+				snprintf(v + strlen(v), sizeof v - strlen(v), "%s%s", k++ ? ", " : "", ns);
+		fclose(f);
+	}
+	row("DNS", *v ? v : "none");
+	return mac;
+}
+
 /* -- status (viewer) -- */
 
 static void page_status(struct ui *u)
 {
-	char v[200], w[64], a[INET_ADDRSTRLEN], m[INET_ADDRSTRLEN], ts[24], ntp[NTP_MAX][64], rep[256] = "", line[256];
-	uint8_t mac[6];
-	struct in_addr ip, mask;
-	int mtu, n, prefix = 0;
+	char v[200], w[64], a[INET_ADDRSTRLEN], ts[24], ntp[NTP_MAX][64], rep[256] = "", line[256];
+	const uint8_t *mac_row;
+	int n;
 	double up;
 	(void)u;
 	S("<p><img src=\"/snapshot.jpg\" alt=\"snapshot\" width=\"640\" height=\"360\"></p><table>");
@@ -5035,40 +5077,12 @@ static void page_status(struct ui *u)
 	if (tot > 0 && avail >= 0) snprintf(v, sizeof v, "%ld MiB free of %ld MiB", avail / 1024, tot / 1024);
 	else snprintf(v, sizeof v, "unknown");
 	row("Memory", v);
-	if_info(mac, &ip, &mask, &mtu);
-	for (uint32_t x = ntohl(mask.s_addr); x & 0x80000000u; x <<= 1) prefix++;
-	inet_ntop(AF_INET, &ip, a, sizeof a);
-	inet_ntop(AF_INET, &mask, m, sizeof m);
-	snprintf(v, sizeof v, "%s/%d (netmask %s) on %s", a, prefix, m, ifname);
-	row("Address", v);
-	snprintf(v, sizeof v, "none");
-	if ((f = fopen(route_path, "r"))) {                /* the default route on our interface */
-		char ifn[IFNAMSIZ + 1];
-		unsigned long dst, gw;
-		unsigned fl;
-		while (fgets(line, sizeof line, f))
-			if (sscanf(line, "%16s %lx %lx %x", ifn, &dst, &gw, &fl) == 4 && !strcmp(ifn, ifname) && !dst &&
-			    (fl & 2)) {
-				struct in_addr g = { (in_addr_t)gw };     /* /proc prints it in network order */
-				inet_ntop(AF_INET, &g, v, sizeof v);
-				break;
-			}
-		fclose(f);
-	}
-	row("Gateway", v);
-	*v = 0;
-	if ((f = fopen(resolv_path, "r"))) {
-		char ns[64];
-		for (int k = 0; k < 3 && fgets(line, sizeof line, f);)
-			if (sscanf(line, "nameserver %63s", ns) == 1 && strspn(ns, "0123456789abcdefABCDEF.:") == strlen(ns))
-				snprintf(v + strlen(v), sizeof v - strlen(v), "%s%s", k++ ? ", " : "", ns);
-		fclose(f);
-	}
-	row("DNS", *v ? v : "none");
-	snprintf(v, sizeof v, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	mac_row = net_now_rows();
+	snprintf(v, sizeof v, "%02x:%02x:%02x:%02x:%02x:%02x", mac_row[0], mac_row[1], mac_row[2], mac_row[3],
+		 mac_row[4], mac_row[5]);
 	row("MAC", v);
-	S("</table><p class=\"note\">Streams as configured (rtspd uses them from its start). The network "
-	  "is set by DHCP.</p>");
+	S("</table><p class=\"note\">Streams as configured (rtspd uses them from its start). The address is "
+	  "%s (an admin changes it on the Network page).</p>", net_static() ? "static" : "from DHCP");
 }
 
 /* -- image (operator) -- */
@@ -6792,6 +6806,14 @@ static void post_firmware(struct ui *u, int install)
 	       "this page then. Settings, users and keys are kept.", upd.version);
 }
 
+/* Reboot once this POST's reply is out (reboot_check) */
+static void reboot_soon(struct ui *u)
+{
+	reboot_at = mono_ms() > 0 ? mono_ms() : 1;
+	reboot_c = u->c;
+	reboot_grant = req_grant;
+}
+
 static void post_system(struct ui *u)
 {
 	const char *act = form_get("do");
@@ -6808,10 +6830,8 @@ static void post_system(struct ui *u)
 		return;
 	}
 	if (ticked("confirm") != 1) { ui_say(u, 400, "Tick the box to confirm."); return; }
-	reboot_at = mono_ms() > 0 ? mono_ms() : 1;
-	reboot_c = u->c;
-	reboot_grant = req_grant;
 	LOG("reboot requested by %s\n", u->user);
+	reboot_soon(u);
 	ui_say(u, 200, "Rebooting now. The camera is back in about a minute.");
 }
 
@@ -6857,6 +6877,233 @@ static void ui_page(struct ui *u)
 	p->show(u);
 	S("</main></body></html>\n");
 	html_send(u->c, u->code);
+}
+
+/* -- network (admin, #80 part 2) --
+ * The settings are camcfg's (camcfg net, through the monitor's "net" op); rcS's net-up applies
+ * them at boot. A change applies at the next reboot and is on trial there: net-up keeps the
+ * settings it is trying in /run/net-trial (camcfg net show's text, 0644) and reverts and reboots
+ * after NET_TRIAL_S unless Keep (camcfg net confirm) comes first. So the page has three states:
+ * nothing waits (the form); a change saved, applying at the next reboot (Reboot now, Cancel); the
+ * change on trial in this boot (Keep, Go back now). */
+
+static long boot_seconds(void);
+#define NET_TRIAL_S 600                /* net-up's confirmation wait (NET_CONFIRM_S) */
+static const char *net_trial_path = "/run/net-trial";      /* net-up's; the host test: its own */
+
+/* KEY's value from text's "KEY=VALUE" lines, into out ("" if none) */
+static void line_val(const char *text, const char *key, char *out, size_t cap)
+{
+	size_t kl = strlen(key);
+	*out = 0;
+	for (const char *l = text; *l;) {
+		size_t n = strcspn(l, "\n");
+		if (n > kl && !strncmp(l, key, kl) && l[kl] == '=') {
+			snprintf(out, cap, "%.*s", (int)(n - kl - 1), l + kl + 1);
+			return;
+		}
+		l += n + (l[n] == '\n');
+	}
+}
+
+struct netview {
+	int ok, pending, trial;            /* read; a change waits (saved or on trial); on trial now */
+	char show[512];                    /* camcfg net show's text */
+	char mode[8], address[16], netmask[16], gateway[16], dns[48], hostname[64];
+	char b_conf[8], b_mode[8], b_state[10], b_reason[200];    /* /run/net-status: this boot */
+};
+
+/* camcfg net ACTION (fields: action, mode, address, gateway, dns, hostname); its status, its text in out */
+static int net_cmd(const char *const f[6], char *out, size_t cap)
+{
+	return cfg_exec(MON_NET, 6, f, out, cap);
+}
+
+static void net_view(struct netview *v)
+{
+	static const char *const show[6] = { "show", "", "", "", "", "" };
+	char st[512], p[4], trial[600];
+	memset(v, 0, sizeof *v);
+	if (!net_cmd(show, v->show, sizeof v->show)) {
+		v->ok = 1;
+		line_val(v->show, "mode", v->mode, sizeof v->mode);
+		line_val(v->show, "address", v->address, sizeof v->address);
+		line_val(v->show, "netmask", v->netmask, sizeof v->netmask);
+		line_val(v->show, "gateway", v->gateway, sizeof v->gateway);
+		line_val(v->show, "dns", v->dns, sizeof v->dns);
+		line_val(v->show, "hostname", v->hostname, sizeof v->hostname);
+		line_val(v->show, "pending", p, sizeof p);
+		v->pending = !strcmp(p, "1");
+		/* on trial: net-up is waiting on exactly these settings */
+		v->trial = v->pending && pub_read(net_trial_path, trial, sizeof trial) && !strcmp(trial, v->show);
+	}
+	if (pub_read(net_status_path, st, sizeof st)) {
+		line_val(st, "configured", v->b_conf, sizeof v->b_conf);
+		line_val(st, "mode", v->b_mode, sizeof v->b_mode);
+		line_val(st, "state", v->b_state, sizeof v->b_state);
+		line_val(st, "reason", v->b_reason, sizeof v->b_reason);
+	}
+}
+
+/* camcfg's message without its "camcfg: " and with lines joined */
+static void net_msg(char *s)
+{
+	if (!strncmp(s, "camcfg: ", 8)) memmove(s, s + 8, strlen(s + 8) + 1);
+	for (char *c = s; *c; c++)
+		if (*c == '\n') *c = c[1] ? ' ' : 0;
+}
+
+static void page_network(struct ui *u)
+{
+	struct netview v;
+	char cidr[32] = "", dns[48];
+	net_view(&v);
+	S("<table>");
+	net_now_rows();
+	row("Settings in use", !*v.b_mode ? "unknown (no net-status)" : !strcmp(v.b_mode, "static") ? "static" : "DHCP");
+	S("</table>");
+	if (!strcmp(v.b_state, "fallback")) {
+		S("<p class=\"warn\">The static settings failed at this boot (");
+		E(v.b_reason);
+		S("), so the camera uses DHCP. They are kept: check them below.</p>");
+	} else if (!strcmp(v.b_state, "reverted")) {
+		S("<p class=\"warn\">The changed settings failed at this boot (");
+		E(v.b_reason);
+		S("), so the camera went back to the previous ones.</p>");
+	}
+	if (!v.ok) {
+		S("<p class=\"warn\">The network settings can't be read: the camera uses DHCP.</p>");
+		return;
+	}
+	if (reboot_at || bk_rebooting) return;
+	if (v.trial) {
+		long left = (NET_TRIAL_S - boot_seconds() + 59) / 60;
+		S("<h2>Keep these settings?</h2><p class=\"warn\">The camera is trying new network settings. Keep "
+		  "them ");
+		if (left > 0) S("within about %ld minute%s", left, left == 1 ? "" : "s");
+		else S("now");
+		S(", or it goes back to the previous settings and reboots.</p>");
+		form_open(u, "keep");
+		S("<button type=\"submit\">Keep</button></form>");
+		form_open(u, "revert");
+		S("<button type=\"submit\">Go back now</button></form><p class=\"note\">Go back now reboots the "
+		  "camera with the previous settings, at its previous address.</p>");
+		return;
+	}
+	if (v.pending) {
+		S("<h2>Saved change</h2><p class=\"warn\">A network change is saved: it applies when the camera "
+		  "reboots. Then open this page at the camera's address with the new settings and press Keep "
+		  "within %d minutes, or it goes back to the current settings.</p>", NET_TRIAL_S / 60);
+		form_open(u, "reboot");
+		checkbox("confirm", "Reboot now", 0);
+		S("<button type=\"submit\">Reboot</button></form>");
+		form_open(u, "revert");
+		S("<button type=\"submit\">Cancel the change</button></form>");
+	}
+	if (!strcmp(v.mode, "static") && *v.address && *v.netmask) {
+		struct in_addr m;
+		int pfx = 0;
+		if (inet_pton(AF_INET, v.netmask, &m) == 1)
+			for (uint32_t x = ntohl(m.s_addr); x & 0x80000000u; x <<= 1) pfx++;
+		snprintf(cidr, sizeof cidr, "%s/%d", v.address, pfx);
+	}
+	snprintf(dns, sizeof dns, "%s", v.dns);
+	for (char *c = dns; *c; c++)
+		if (*c == ' ') *c = ',';
+	static const char *const modes[2] = { "dhcp", "static" }, *const mode_labels[2] = { "DHCP", "Static" };
+	S("<h2>%s</h2>", v.pending ? "Change the saved settings" : "Settings");
+	form_open(u, NULL);
+	choice("mode", "Address", modes, mode_labels, 2, !strcmp(v.mode, "static") ? "static" : "dhcp");
+	S("<label>Static address <input type=\"text\" name=\"address\" maxlength=\"18\" placeholder=\"A.B.C.D/24\" "
+	  "value=\"");
+	E(cidr);
+	S("\"></label><label>Gateway <input type=\"text\" name=\"gateway\" maxlength=\"15\" value=\"");
+	E(v.gateway);
+	S("\"></label><p class=\"note\">Static only: the address with its prefix length, and the router. The "
+	  "address must be in the camera network the firmware was built for (its HTTPS certificate covers "
+	  "nothing else).</p><label>DNS servers <input type=\"text\" name=\"dns\" maxlength=\"47\" value=\"");
+	E(dns);
+	S("\"></label><p class=\"note\">Up to 3 IPv4 addresses, separated by commas. Empty: DHCP's servers "
+	  "(static: none, so NTP needs server addresses, not names).</p><label>Host name <input type=\"text\" "
+	  "name=\"hostname\" maxlength=\"63\" value=\"");
+	E(v.hostname);
+	S("\"></label><p class=\"note\">Lower-case letters, digits and -. Empty: the default.</p>"
+	  "<button type=\"submit\">Save</button></form><p class=\"note\">A change applies at the next reboot "
+	  "and must then be kept on this page within %d minutes, or the camera goes back to the settings it "
+	  "had. If a static address doesn't work at boot (another device has it, or the gateway doesn't "
+	  "answer), the camera uses DHCP for that boot. A new address also needs changing in recorders "
+	  "(ONVIF, RTSP).</p>", NET_TRIAL_S / 60);
+}
+
+static void post_network(struct ui *u)
+{
+	const char *d = form_get("do");
+	struct netview v;
+	char out[1024], dns[64];
+	if (reboot_at || bk_rebooting) { ui_say(u, 409, "The camera is rebooting."); return; }
+	if (upd.state == UPD_PENDING || upd.state == UPD_RUNNING) {
+		ui_say(u, 409, "Firmware is being installed: the camera reboots by itself.");
+		return;
+	}
+	net_view(&v);
+	if (!v.ok) { ui_say(u, 500, "The network settings can't be read."); return; }
+	if (d && !strcmp(d, "keep")) {
+		static const char *const f[6] = { "confirm", "", "", "", "", "" };
+		if (!v.trial) { ui_say(u, 409, "No network change is on trial."); return; }
+		if (net_cmd(f, out, sizeof out)) { net_msg(out); ui_say(u, 500, "Not kept: %s", out); return; }
+		LOG("network settings kept by %s\n", u->user);
+		ui_say(u, 200, "Kept: these network settings stay.");
+		return;
+	}
+	if (d && !strcmp(d, "revert")) {
+		static const char *const f[6] = { "revert", "", "", "", "", "" };
+		if (!v.pending) { ui_say(u, 409, "No network change waits."); return; }
+		if (net_cmd(f, out, sizeof out)) { net_msg(out); ui_say(u, 500, "Not reverted: %s", out); return; }
+		if (!v.trial) {
+			LOG("network change cancelled by %s\n", u->user);
+			ui_say(u, 200, "The change is cancelled: the next reboot keeps the current settings.");
+			return;
+		}
+		LOG("network change on trial reverted by %s: rebooting\n", u->user);
+		reboot_soon(u);
+		ui_say(u, 200, "Going back to the previous settings: the camera reboots now and is back in about a "
+		       "minute at its previous address.");
+		return;
+	}
+	if (d && !strcmp(d, "reboot")) {
+		if (!v.pending || v.trial) { ui_say(u, 409, "No saved network change waits for a reboot."); return; }
+		if (ticked("confirm") != 1) { ui_say(u, 400, "Tick the box to confirm."); return; }
+		LOG("reboot for a network change, by %s\n", u->user);
+		reboot_soon(u);
+		ui_say(u, 200, "Rebooting with the new network settings. Open this page at the camera's address with "
+		       "them and press Keep within %d minutes.", NET_TRIAL_S / 60);
+		return;
+	}
+	if (d) { ui_say(u, 400, "Unknown action."); return; }
+	if (v.trial) { ui_say(u, 409, "Keep the settings on trial, or go back, first."); return; }
+	const char *m = form_get("mode"), *a = form_get("address"), *g = form_get("gateway"), *n = form_get("dns"),
+		   *h = form_get("hostname");
+	if (!m || (strcmp(m, "dhcp") && strcmp(m, "static"))) { ui_say(u, 400, "Address: DHCP or Static."); return; }
+	int st = !strcmp(m, "static");
+	size_t k = 0;
+	for (const char *c = n ? n : ""; *c && k < sizeof dns - 1; c++)   /* "a, b" as "a,b" */
+		if (*c != ' ') dns[k++] = *c;
+	dns[k] = 0;
+	const char *f[6] = { "set", m, st && a ? a : "", st && g ? g : "", dns, h ? h : "" };
+	int rc = net_cmd(f, out, sizeof out);
+	if (rc) {
+		net_msg(out);
+		ui_say(u, rc == MON_DENIED ? 403 : rc < 0 ? 500 : 400, "Not saved: %s", *out ? out : "camcfg failed");
+		return;
+	}
+	/* camcfg's stderr (the no-dns warning) can come before its stdout */
+	int nodns = strstr(out, "no dns") != NULL;
+	if (strstr(out, "saved:")) {
+		LOG("network change saved by %s (mode %s)\n", u->user, m);
+		ui_say(u, 200, "Saved. It applies when the camera reboots (below); then keep it on this page within %d "
+		       "minutes.%s", NET_TRIAL_S / 60, nodns ? " No DNS servers: NTP server names won't resolve." : "");
+	} else if (strstr(out, "back to the confirmed")) ui_say(u, 200, "Back to the current settings: no change waits.");
+	else ui_say(u, 200, "Nothing changed.");
 }
 
 /* ---- First-boot claim and admin recovery (#128, docs/CLAIM.md) ---------------------------------
@@ -8467,7 +8714,7 @@ static void disco_read(void)
 
 #define MON_HDR 16                     /* u32 op, u64 grant, u32 len */
 #define MON_RHDR 8                     /* i32 status, u32 len */
-#define MON_NF 5                       /* fields in a request, at most */
+#define MON_NF 6                       /* fields in a request, at most */
 #define GRANT_S 30
 #define GRANT_OPS 48
 #define GRANT_N 64                     /* grants kept; a full table drops the oldest */
@@ -8506,6 +8753,8 @@ static const struct mon_op {
 	[MON_UNLOCK_CH] = { "unlock-ch", 0, L_PRE, { 0 }, { 0 }, { 0 } },
 	[MON_UNLOCK] = { "unlock", 3, L_PRE, { C_PRINT, C_PRINT, C_PRINT }, { 15, 7, 64 },
 			 { "address", "action", "challenge" } },
+	[MON_NET] = { "net", 6, L_ADMIN, { C_PRINT, C_PRINT, C_PRINT, C_PRINT, C_PRINT, C_PRINT }, { 7, 6, 18, 15, 47, 63 },
+		      { "action", "mode", "address", "gateway", "dns", "hostname" } },
 };
 
 static int mon_fd = -1;                /* the worker's end of the socket pair; -1: in-process */
@@ -9199,7 +9448,8 @@ static int mon_run(int op, uint64_t grant, char **f, char *t, size_t cap, size_t
 	const char *why = "";
 	struct grant *g = NULL;
 	int bad = op == MON_SET || op == MON_USER || op == MON_SSHKEY || op == MON_CLAIM || op == MON_RECOVER ||
-		  op == MON_BK_EXPORT || op == MON_BK_RESTORE || op == MON_BK_SETUP || op == MON_UNLOCK ? 1 : MON_DENIED;
+		  op == MON_BK_EXPORT || op == MON_BK_RESTORE || op == MON_BK_SETUP || op == MON_UNLOCK || op == MON_NET ?
+		  1 : MON_DENIED;
 	for (int i = 0; i < o->nf; i++)
 		if ((why = field_why(f[i], o->cls[i], o->max[i]))) return say(t, cap, tn, bad, "%s %s", o->fn[i], why);
 	if (o->role == L_PRE) {
@@ -9228,6 +9478,13 @@ static int mon_run(int op, uint64_t grant, char **f, char *t, size_t cap, size_t
 		    !(!strcmp(f[0], "del") && strlen(f[1]) >= 1 && strlen(f[1]) <= 2 && strspn(f[1], "0123456789") == strlen(f[1])))
 			return say(t, cap, tn, 1, "sshkey: a bad request");
 		break;
+	case MON_NET: {                                     /* set takes a mode; the others no values */
+		int set = !strcmp(f[0], "set"), vals = *f[1] || *f[2] || *f[3] || *f[4] || *f[5];
+		if ((!set && strcmp(f[0], "show") && strcmp(f[0], "confirm") && strcmp(f[0], "revert")) ||
+		    (set ? !*f[1] : vals))
+			return say(t, cap, tn, 1, "net: a bad request");
+		break;
+	}
 	case MON_SETTIME: {
 		size_t a = strlen(f[0]), b = strlen(f[1]);
 		long long e = atoll(f[0]);
@@ -9255,6 +9512,19 @@ static int mon_run(int op, uint64_t grant, char **f, char *t, size_t cap, size_t
 		int add = !strcmp(f[0], "add");
 		if (add) snprintf(in, sizeof in, "%s\n", f[1]);
 		return mon_camcfg(conf_path, args, add ? in : NULL, t, tn);
+	}
+	case MON_NET: {                                     /* camcfg net ACTION [KEY=VALUE...] */
+		static const char *const key[5] = { "mode=", "address=", "gateway=", "dns=", "hostname=" };
+		char kv[5][80];
+		const char *args[8] = { "net", f[0] };
+		int n = 2;
+		for (int i = 0; i < 5; i++)
+			if (*f[i + 1]) {
+				snprintf(kv[i], sizeof kv[i], "%s%s", key[i], f[i + 1]);
+				args[n++] = kv[i];
+			}
+		args[n] = NULL;
+		return mon_camcfg(conf_path, args, NULL, t, tn);
 	}
 	case MON_SETTIME: return mon_settime(f, t, cap, tn);
 	case MON_REBOOT: return mon_reboot(t, cap, tn);

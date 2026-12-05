@@ -68,6 +68,7 @@ class NetUp(unittest.TestCase):
              'case " $* " in *" -D "*) exit $(cat "{dad}" 2>/dev/null || echo 0) ;; esac\n'
              'exit $(cat "{gw}" 2>/dev/null || echo 0)\n'.format(log=self.log, dad=self.dad, gw=self.gw))
         self.status = os.path.join(self.d, "net-status")
+        self.trial = os.path.join(self.d, "net-trial")
         self.dns = os.path.join(self.d, "net-dns")
         self.resolv = os.path.join(self.d, "resolv.conf")
         self.failed = os.path.join(self.d, "data-failed")
@@ -77,7 +78,7 @@ class NetUp(unittest.TestCase):
 
     def net_up(self, *args):
         e = {"PATH": "/usr/bin:/bin", "CAM_STUB_PATH": self.bin, "DATA_DIR": self.cam,
-             "DATA_FAILED": self.failed, "NET_STATUS": self.status, "NET_DNS": self.dns,
+             "DATA_FAILED": self.failed, "NET_STATUS": self.status, "NET_TRIAL": self.trial, "NET_DNS": self.dns,
              "NET_RESOLV": self.resolv, "NET_WAIT_SPAWN": os.path.join(self.bin, "spawn"),
              "NET_CARRIER": getattr(self, "carrier", os.path.join(self.d, "no-carrier-file")),
              "CAMCTL_SOCK": "/nonexistent/camd.sock"}
@@ -242,14 +243,39 @@ class NetUp(unittest.TestCase):
         self.assertIn("spawn wait", c)
         self.assertEqual(self.stat()["pending"], "1")
         self.assertTrue(any("confirm within 10 minutes" in l for l in c), c)
+        with open(self.trial) as f:                           # the settings on trial, for the page
+            self.assertEqual(f.read(), self.cc("net", "show").stdout)
+        self.assertEqual(os.stat(self.trial).st_mode & 0o777, 0o644)
+
+    def test_no_trial_file_without_a_change(self):
+        self.put(self.trial, "stale\n")
+        self.net_up()
+        self.assertFalse(os.path.exists(self.trial))
 
     def test_wait_reverts_and_reboots(self):
         self.set(*self.STATIC)
+        self.net_up()                                         # the boot that tries it
         self.net_up("wait")
         c = self.calls()
         self.assertIn("reboot", c)
         self.assertNotIn("net.mode=static", self.conf())
         self.assertFalse(os.path.exists(os.path.join(self.cam, "net-pending")))
+        self.assertFalse(os.path.exists(self.trial))
+
+    def test_wait_after_keep_and_a_new_change(self):
+        # kept during the trial, then another change saved: that one is tried at the next boot,
+        # and this boot's wait leaves it alone
+        self.set(*self.STATIC)
+        self.net_up()
+        self.confirm()
+        self.set("mode=static", "address=192.0.2.160/24", "gateway=192.0.2.1")
+        self.net_up("wait")
+        c = self.calls()
+        self.assertNotIn("reboot", c)
+        self.assertIn("net.address=192.0.2.160/24", self.conf())
+        self.assertTrue(os.path.exists(os.path.join(self.cam, "net-pending")))
+        self.assertTrue(any("changed during the confirmation wait" in l for l in c), c)
+        self.assertFalse(os.path.exists(self.trial))
 
     def test_wait_after_confirm_does_nothing(self):
         self.set(*self.STATIC)

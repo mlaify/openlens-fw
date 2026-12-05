@@ -129,6 +129,7 @@ Each helper prints one line on stdout, and its errors on stderr.
   - `ip san=A want=B`;
   - `expiring not_after=...`: less than 30 days left, or already expired;
   - `not-yet-valid san=A`;
+  - `subject san=A`: the subject isn't `CN=camera <IP>` (a certificate issued before #202);
 - `bad <reason>`, exit 2, for example:
   - `bad missing ca.crt`;
   - `bad ca.crt has no name constraints`;
@@ -157,7 +158,10 @@ camcfg should rely only on the first word. Dates are not judged while the clock 
 - notBefore = max(now, BUILD_EPOCH) − 1 day; valid for 10 years.
 
 **Server certificate.**
-- Subject `CN=<IP>`; SAN `IP:<IP>` only.
+- Subject `CN=camera <IP>`; SAN `IP:<IP>` only. Not `CN=<IP>`: with no DNS SAN, OpenSSL checks a
+  hostname-like CN against the CA's `DNS:invalid` constraint and refuses the chain ("permitted
+  subtree violation", #202). `check` renews a certificate with any other subject, so a camera
+  that made its certificate before the fix reissues it (same key, same CA) on the next start.
 - `basicConstraints` CA:FALSE.
 - `keyUsage` digitalSignature (critical); `extendedKeyUsage` serverAuth (mbedTLS writes it
   critical).

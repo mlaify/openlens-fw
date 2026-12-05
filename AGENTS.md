@@ -99,7 +99,10 @@ merge-without-review). Details: `docs/RESUME.md` §10.
 
 **Live work:**
 - **To try a change on a camera:** build a release with a new version, sign it, and install it
-  on cam #1 (web UI or SSH, RESUME §6.5). Then cam #2, only with the owner's OK.
+  on cam #1 (web UI or SSH, RESUME §6.5). Then cam #2, only with the owner's OK. The owner does
+  all of it with `scripts/bench-update.sh --install BRANCH` (it asks before each camera): push the
+  branch, give the owner that command and the PR's test steps; a PR is ready to merge once the
+  owner reports it working on the cameras.
 - Read live values over SSH: `camcfg ctl get`, `logread`, `camcfg tls show`.
 - **Security evidence:** `python3 scripts/gate3-live.py <cam> --admin NAME [--viewer N --operator N
   --camfw PKG... --lockout --skip-nmap]`, run by the owner. A change that touches auth, listeners,
