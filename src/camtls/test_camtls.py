@@ -249,8 +249,18 @@ def main():
                 "-set_serial", "9", "-days", "30", "-extfile", o + "/ext.cnf", "-extensions", "v3",
                 "-out", o + "/server.crt")
     r = openssl("verify", "-CAfile", o + "/ca.crt", o + "/server.crt")
-    check(x.returncode == 0 and r.returncode != 0 and "permitted subtree violation" in r.stdout + r.stderr,
-          "openssl verify refuses a leaf with CN=<IP> (the #202 bug): " + (r.stdout + r.stderr).strip()[-60:])
+    said = (r.stdout + r.stderr).strip()[-60:]
+    cn_refused = r.returncode != 0 and "permitted subtree violation" in r.stdout + r.stderr
+    v = re.match(r"OpenSSL (\d+)\.", openssl("version").stdout)
+    if v and v.group(1) == "3":
+        # the clients #202 is about: OpenSSL 3 reads the CN as a DNS name and refuses the chain
+        check(x.returncode == 0 and cn_refused,
+              "openssl verify (3.x) refuses a leaf with CN=<IP> (the #202 bug): " + said)
+    else:
+        # OpenSSL 4.1.0 accepts it (the owner's Mac, 2026-12-06); either way, check renews it below
+        check(x.returncode == 0 and (cn_refused or r.returncode == 0),
+              "openssl verify (%s) on a leaf with CN=<IP>: %s: %s"
+              % (v.group(0) if v else "unknown version", "refused" if cn_refused else "accepted", said))
     rc, out, _ = camtls("check", o, "192.0.2.159")
     check(rc == 1 and out == "renew subject san=192.0.2.159", "check renews a CN=<IP> leaf: " + out)
     rc, out, _ = camtls("issue", o, "192.0.2.159", o)
