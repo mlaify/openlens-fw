@@ -3,7 +3,7 @@
 # bench-update.sh: build a branch as a signed release update for the builder's own cameras, so a
 # feature is tried on real hardware before it merges. Owner's Mac (Docker Desktop, the signing key):
 #
-#   scripts/bench-update.sh [--install] [--version YYYYMMDD.N] [--no-fetch] [BRANCH]
+#   scripts/bench-update.sh [--install] [--version YYYYMMDD.N] [--no-fetch] [--no-archive] [BRANCH]
 #
 # BRANCH is a branch on origin (default main). The build runs in a separate git worktree
 # (BENCH_DIR), so this checkout keeps whatever branch and changes it has. Steps:
@@ -16,6 +16,9 @@
 #   4. rebuild camtls when src/camtls or CAM_NET changed since its last build, then src/build.sh
 #      and a release build-rootfs.sh (never --bench: no accounts or keys inside, RESUME §6.3);
 #   5. sign with make-update.sh (PIN and touch), giving build/update/VERSION.camfw in BENCH_DIR;
+#      a build of main is a release: scripts/archive-release.sh then tags it vVERSION (signed) and
+#      puts it on the dev repo's GitHub Releases, before any install (--no-archive skips that; a
+#      failed archive stops here and says how to run it again);
 #   6. with --install: one camera at a time, camupdate --check, ask, install, then wait up to
 #      5 minutes for the camera to come back with the new version; stop at the first that doesn't.
 #      Without --install, print the commands.
@@ -26,17 +29,20 @@
 #   STOCK_ROOTFS=/path/to/stock-rootfs           the stock rootfs dump (build-rootfs.sh's /vendor)
 #   CAM_SSH_OPTS="-i $HOME/.ssh/<camera-key> -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_cam"
 #   BENCH_DIR=/path/to/openlens-fw-bench         optional; default: openlens-fw-bench next to this checkout
+#   ARCHIVE_REPO=owner/name                      optional; the private repo for releases (default: origin's)
 # The cameras get the build in BENCH_CAMS order (cam #1 first): the script asks before each one, so
 # cam #2 still gets an update only with the owner's OK for it (AGENTS.md).
-# Each package gets build/update/VERSION.info in BENCH_DIR (branch, commit, time): what each camera runs.
+# Each package gets build/update/VERSION.info in BENCH_DIR (branch, commit, time): what each camera runs,
+# and VERSION.build-info.txt (the image's BUILD-INFO.txt).
 set -euo pipefail
 
 usage() { sed -n '3,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-INSTALL=0 FETCH=1 VERSION='' BRANCH=''
+INSTALL=0 FETCH=1 ARCHIVE=1 VERSION='' BRANCH=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--install) INSTALL=1 ;;
 	--no-fetch) FETCH=0 ;;
+	--no-archive) ARCHIVE=0 ;;
 	--version) [ $# -ge 2 ] || usage; VERSION=$2; shift ;;
 	-h|--help) usage ;;
 	-*) echo "unknown option: $1" >&2; usage ;;
@@ -51,7 +57,7 @@ BRANCH=${BRANCH:-main}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CONF=$ROOT/bench-conf/bench.conf
 [ -f "$CONF" ] || { echo "missing $CONF: see the settings at the top of $0" >&2; exit 1; }
-BENCH_CAMS='' SIGN_KEY='' STOCK_ROOTFS='' CAM_SSH_OPTS='' BENCH_DIR=''
+BENCH_CAMS='' SIGN_KEY='' STOCK_ROOTFS='' CAM_SSH_OPTS='' BENCH_DIR='' ARCHIVE_REPO=''
 # shellcheck disable=SC1090
 . "$CONF"
 BENCH_DIR=${BENCH_DIR:-$(dirname "$ROOT")/openlens-fw-bench}
@@ -144,6 +150,22 @@ PKG=$BENCH_DIR/build/update/$VERSION.camfw
 [ -f "$PKG" ] || { echo "make-update.sh didn't write $PKG" >&2; exit 1; }
 printf 'version=%s\nbranch=%s\ncommit=%s\nbuilt=%s\n' "$VERSION" "$BRANCH" "$SHA" \
 	"$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "build/update/$VERSION.info"
+cp build/rootfs/BUILD-INFO.txt "build/update/$VERSION.build-info.txt"
+
+# 5b. a build of main is a release: archive it before it goes anywhere
+AGAIN="cd $BENCH_DIR && ${ARCHIVE_REPO:+ARCHIVE_REPO=$ARCHIVE_REPO }scripts/archive-release.sh $VERSION"
+if [ "$BRANCH" != main ]; then
+	echo "not archived: only builds of main are releases"
+elif [ "$ARCHIVE" = 0 ]; then
+	echo "not archived (--no-archive). Later: $AGAIN"
+else
+	[ -f scripts/archive-release.sh ] || { echo "origin/main has no scripts/archive-release.sh: use --no-archive" >&2; exit 1; }
+	ARCHIVE_REPO=$ARCHIVE_REPO bash scripts/archive-release.sh "$VERSION" || {
+		echo "archiving $VERSION failed (the package is built: $PKG). Run it again with:" >&2
+		echo "  $AGAIN" >&2
+		exit 1
+	}
+fi
 
 # 6. install
 if [ "$INSTALL" = 0 ]; then

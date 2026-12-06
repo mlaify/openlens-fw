@@ -11,8 +11,12 @@ make-update.sh signs with a throwaway ssh-keygen key. Checks: the branch builds 
 worktree and the owner's checkout is untouched; the version is newer than both cameras and every
 package already built; camtls is rebuilt only when src/camtls changes; --install goes camera by
 camera, asks each time and stops at a "no" or a camera that doesn't come back; an unreadable camera
-needs --version, an old --version and a bench tree with changes are refused.
+needs --version, an old --version and a bench tree with changes are refused. A build of main is a
+release: archive-release.sh runs before any install, against the GitHub emulation of
+test_archive_release.py (the v* tag rule on the origin, a stub gh); a branch build or --no-archive
+isn't archived, and a failed archive stops before the cameras and can be run again.
 """
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -20,6 +24,9 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("test_archive_release", os.path.join(HERE, "test_archive_release.py"))
+AR = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(AR)
 
 DOCKER = r"""#!/usr/bin/env bash
 set -eu
@@ -62,7 +69,7 @@ case "$*" in
 "cat /etc/cam/version") cat "$st.version" ;;
 "camupdate --check") cat > /dev/null; echo "ok"; [ ! -e "$st.refuse" ] ;;
 camupdate)
-	v=$(head -c 512 | sed -n 's/^version=//p')
+	v=$(head -c 512 | LC_ALL=C sed -n 's/^version=//p')
 	[ -e "$st.stuck" ] || echo "$v" > "$st.version" ;;
 *) echo "unexpected command: $*" >&2; exit 1 ;;
 esac
@@ -79,6 +86,7 @@ class BenchUpdate(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
         t = self.t
+        AR.isolate_git(self, t)
         self.bin = os.path.join(t, "bin")
         self.cams = os.path.join(t, "cams")
         os.makedirs(self.bin)
@@ -92,7 +100,7 @@ class BenchUpdate(unittest.TestCase):
         up = os.path.join(t, "up")
         os.makedirs(os.path.join(up, "scripts"))
         os.makedirs(os.path.join(up, "src", "camtls"))
-        for s in ("bench-update.sh", "make-update.sh"):
+        for s in ("bench-update.sh", "make-update.sh", "archive-release.sh"):
             shutil.copy(os.path.join(HERE, s), os.path.join(up, "scripts", s))
         self.write(os.path.join(up, "src", "camtls", "camtls.c"), "v1\n")
         self.write(os.path.join(up, ".gitignore"), "build/\nbench-conf/\ncam-net.local\nrootfs/update-keys.local\n")
@@ -111,11 +119,13 @@ class BenchUpdate(unittest.TestCase):
         self.write(os.path.join(self.root, "cam-net.local"), "192.0.2.0/24\n")
         os.makedirs(os.path.join(t, "stock", "config"))
         self.write(os.path.join(self.root, "bench-conf", "bench.conf"),
-                   f'BENCH_CAMS="cam1 cam2"\nSIGN_KEY={t}/signkey\nSTOCK_ROOTFS={t}/stock\n')
+                   f'BENCH_CAMS="cam1 cam2"\nSIGN_KEY={t}/signkey\nSTOCK_ROOTFS={t}/stock\nARCHIVE_REPO={AR.REPO}\n')
         self.bench = os.path.join(t, "dev", "openlens-fw-bench")
         self.log = os.path.join(t, "log")
         self.set_cam("cam1", "20990101.4")
         self.set_cam("cam2", "20990101.2")
+        self.gh = AR.Emulation()
+        self.gh.setup(t, up, self.root, self.bin)
 
     def tearDown(self):
         shutil.rmtree(self.t)
@@ -138,8 +148,7 @@ class BenchUpdate(unittest.TestCase):
     def run_bench(self, *args, answers=""):
         tty = os.path.join(self.t, "answers")
         self.write(tty, answers)
-        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], STUB_LOG=self.log,
-                   CAMS_DIR=self.cams, BENCH_TTY=tty, BENCH_POLL="0")
+        env = self.gh.env(CAMS_DIR=self.cams, BENCH_TTY=tty, BENCH_POLL="0")
         return subprocess.run(["bash", os.path.join(self.root, "scripts", "bench-update.sh"), *args],
                               env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
@@ -236,6 +245,56 @@ class BenchUpdate(unittest.TestCase):
         r = self.run_bench("feat")
         self.assertEqual(r.returncode, 1)
         self.assertIn("has changes to tracked files", r.stderr)
+
+    def test_main_is_archived_before_install(self):
+        r = self.run_bench("--install", answers="y\ny\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        v = "20990101.5"
+        main = sh("git", "-C", self.up, "rev-parse", "main").strip()
+        self.assertEqual(self.gh.origin_tag("v" + v), ("tag", main))
+        rel = self.gh.release("v" + v)
+        self.assertEqual(sorted(rel["assets"]), sorted(AR.NAMES(v)))
+        out = os.path.join(self.bench, "build", "update")
+        for n in AR.NAMES(v)[:3]:
+            with open(os.path.join(out, n), "rb") as f:
+                self.assertEqual(rel["files"][n], f.read(), n)
+        self.assertIn("image: release", rel["files"][v + ".build-info.txt"].decode())
+        self.assertIn(f"archived {v}: https://github.com/{AR.REPO}/releases/tag/v{v}", r.stdout)
+        # the archive comes before the first install
+        log = self.read(self.log).splitlines()
+        first_install = next(i for i, l in enumerate(log) if l.endswith(" camupdate"))
+        created = next(i for i, l in enumerate(log) if l.startswith("gh release create"))
+        self.assertLess(created, first_install)
+        self.assertEqual((self.cam("cam1"), self.cam("cam2")), (v, v))
+
+    def test_branch_build_not_archived(self):
+        r = self.run_bench("feat")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not archived: only builds of main are releases", r.stdout)
+        self.assertEqual(self.gh.gh_calls(""), [])
+        self.assertIsNone(self.gh.origin_tag("v20990101.5"))
+        self.assertTrue(os.path.isfile(os.path.join(self.bench, "build", "update", "20990101.5.build-info.txt")))
+
+    def test_no_archive(self):
+        r = self.run_bench("--no-archive", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"not archived (--no-archive). Later: cd {self.bench} && ARCHIVE_REPO={AR.REPO} "
+                      "scripts/archive-release.sh 20990101.5", r.stdout)
+        self.assertEqual(self.gh.gh_calls(""), [])
+
+    def test_failed_archive_stops_before_install(self):
+        self.gh.inject("create")
+        r = self.run_bench("--install", "main", answers="y\ny\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("archiving 20990101.5 failed", r.stderr)
+        retry = f"cd {self.bench} && ARCHIVE_REPO={AR.REPO} scripts/archive-release.sh 20990101.5"
+        self.assertIn(retry, r.stderr)
+        self.assertEqual([l for l in self.calls("camupdate")], [])
+        self.assertEqual((self.cam("cam1"), self.cam("cam2")), ("20990101.4", "20990101.2"))
+        # the printed command finishes the job (the tag was pushed the first time)
+        r = subprocess.run(["bash", "-c", retry], env=self.gh.env(), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.gh.release("v20990101.5")["assets"]), sorted(AR.NAMES("20990101.5")))
 
     def test_bad_args(self):
         self.assertEqual(self.run_bench("--version", "1.2").returncode, 2)

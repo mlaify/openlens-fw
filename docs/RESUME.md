@@ -310,7 +310,19 @@ The root console closes at that reboot, so `open` it again before every run.
 for origin/BRANCH in its own worktree (default `../openlens-fw-bench`, so this checkout keeps its
 branch), with the next free version, and with `--install` installs on each camera in turn, asking
 first. Settings (cameras, signing key, stock rootfs, SSH options) in `bench-conf/bench.conf`: see
-the script's header. By hand:
+the script's header.
+
+**A release is a build of main** (`scripts/bench-update.sh [--version YYYYMMDD.N] main`). Before any
+install, `scripts/archive-release.sh VERSION` checks the package as camupdate does (signature
+against `rootfs/update-keys.local`, touch and PIN flags, header, payload) and that its commit is on
+origin/main, then pushes a signed tag `vVERSION` (git's signing key; the repo's `v*` tag rule
+wants signed tags and never moves or deletes one) and makes the GitHub release
+"openlens-fw VERSION" on the private dev repo (`ARCHIVE_REPO`, default origin's; a public repo is
+refused: the image carries the builder's CAM_NET, update keys and stock IQ profile) with
+`VERSION.camfw`, `.info`, `.build-info.txt` and `SHA256SUMS`, then downloads them back and compares.
+A failed archive stops before the cameras and prints the command that carries on;
+`--no-archive` skips it; `--dry-run` on the archive script shows what it would do. Branch builds
+aren't archived. By hand:
 1. **Version:** every build needs one newer than the installed version (System page, or
    `/etc/cam/version`): `YYYYMMDD.N`. The default is `<UTC date>.0`, which repeats within a day,
    so set it:
