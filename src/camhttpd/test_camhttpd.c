@@ -192,6 +192,9 @@ static int fake_exec(const char *dir, const char *const *args, const char *in, c
 #define CAMCFG_EXEC fake_exec          /* camcfg user/sshkey for the web UI */
 static int reboots;
 #define DO_REBOOT() (reboots++, 0)
+/* not the host's sync(): it waits for every mounted volume, and a stalled network share then
+ * hangs the test where not even kill -9 ends it (the owner's Mac, 2026-12-06) */
+#define DO_SYNC() ((void)0)
 static const char *camupdate_bin = "/nonexistent/camupdate";   /* test_firmware: a stub script */
 #define CAMUPDATE camupdate_bin
 #define CAMCFG_MS 1500                 /* test_gate3: a hung camcfg is killed sooner than on the camera */
@@ -4322,7 +4325,7 @@ static void test_firmware(const char *dir)
 	check("... staged whole, as sent", fsize(staged) == 300000 && upd.state == UPD_READY && cl.state == 1);
 	calls = slurp(tfile("stub-calls"));
 	/* Gate 3: the monitor opens the staged file (O_NOFOLLOW) and gives it as stdin */
-	expect("camupdate --check -: the upload on its stdin, no shell", calls, "ARGS: --check - PPID:");
+	expect("camupdate --check --no-downgrade -: the upload on its stdin, no shell", calls, "ARGS: --check --no-downgrade - PPID:");
 	expect("... it read every byte", calls, "SIZE:300000\n");
 	expect("... an environment of PATH only", calls, "ENV:PATH=/usr/sbin:/usr/bin:/sbin:/bin\n");
 	absent("... no CU_KEYS (camupdate's test-build override)", calls, "CU_KEYS");
@@ -4581,7 +4584,7 @@ static void test_firmware(const char *dir)
 	       "No checked upload is waiting");
 	for (int i = 0; i < 300 && !strstr(slurp(tfile("stub-calls")), "ENV:"); i++) usleep(10000);
 	calls = slurp(tfile("stub-calls"));
-	expect("camupdate - (no --check): the upload on its stdin", calls, "ARGS: - PPID:");
+	expect("camupdate --no-downgrade - (no --check): the upload on its stdin", calls, "ARGS: --no-downgrade - PPID:");
 	expect("... it read every byte", calls, "SIZE:300000\n");
 	const char *pp = strstr(calls, "PPID:");
 	check("... detached: camhttpd isn't its parent (double fork; camupdate SIGSTOPs us)", pp && atoi(pp + 5) != getpid() &&
@@ -5344,6 +5347,67 @@ static void test_gate3(const char *dir)
 	hw_save(1);
 	check("#7 an unset clock is never saved", !strcmp(slurp(tf), v));
 	build_epoch = BUILD_EPOCH;
+	/* #216: a mark the clock fell far behind (a spoofed NTP answer years ahead, then corrected)
+	 * isn't what the file keeps */
+	const long long YEAR = 365 * 86400LL;
+	time_hw = now + 5 * YEAR; tok_hw = -1; hw_loaded = -1;
+	check("#216 the clock a day or less behind the mark: the mark", (time_hw = now + HW_BACK_S, hw_keep(now) == now + HW_BACK_S));
+	time_hw = now + 5 * YEAR;
+	check("#216 the clock years behind: the clock's time", hw_keep(now) == now);
+	check("#216 ... while it is still at the mark: the mark", hw_keep(now + 5 * YEAR) == now + 5 * YEAR);
+	hw_loaded = now + 105;
+	check("#216 ... never below the floor read at the start", hw_keep(now) == now + 105);
+	tok_hw = now + 200;
+	check("#216 ... nor below the newest accepted token", hw_keep(now) == now + 200);
+	tok_hw = now + 6 * YEAR; hw_loaded = now + 7 * YEAR;
+	check("#216 ... and never above the mark", hw_keep(now) == now + 5 * YEAR);
+	build_epoch = now + 1000000;
+	tok_hw = hw_loaded = -1;
+	check("#216 an unset clock decides nothing", hw_keep(now) == now + 5 * YEAR);
+	build_epoch = BUILD_EPOCH;
+	/* the scenario: started with the floor now - 50 on file; a first NTP answer 5 years ahead,
+	 * saved at the hourly save; then the real time again (the clock here: now, or seconds later) */
+	snprintf(v, sizeof v, "%lld\n", now - 50);
+	write_file(tf, v);
+	time_hw = hw_saved = -1; tok_hw = -1;
+	hw_load();
+	check("#216 the floor read at the start is remembered", hw_loaded == now - 50 && hw_saved == now - 50);
+	time_hw = now + 5 * YEAR;
+	hw_saved = now + 5 * YEAR;                         /* (written while the clock was there) */
+	snprintf(v, sizeof v, "%lld\n", now + 5 * YEAR);
+	write_file(tf, v);
+	hw_saved_at = mono();
+	hw_save(0);
+	check("#216 not rewritten within the hour (NAND)", !strcmp(slurp(tf), v));
+	log_start();
+	hw_save(1);                                        /* the real clock: far behind the mark */
+	lg = log_stop();
+	long long fkept = atoll(slurp(tf));
+	check("#216 the file goes back to the clock's time, not the far mark", fkept >= now && fkept <= (long long)time(NULL));
+	check("#216 ... logged", strstr(lg, "over a day behind its mark") != NULL);
+	check("#216 ... the mark in memory stays (tokens refused until a restart)", time_hw == now + 5 * YEAR);
+	expect("#216 ... a token now: still refused", run(soap_req(DEV, wsse("admin", A_PW, now + 20, 0, 0), B_INFO, NULL)),
+	       "401 Unauthorized");
+	snprintf(v, sizeof v, "%lld\n", now - 50);
+	write_file(tf, v);                                 /* (so that the token below is after the floor) */
+	auth_init();                                       /* the restart */
+	seen_floor = -1;
+	time_hw = hw_saved = hw_loaded = tok_hw = -1;
+	hw_load();
+	check("#216 after a restart the far mark is gone", seen_floor == now - 50 && time_hw == now - 50);
+	expect("#216 ... UsernameToken works again", run(soap_req(DEV, wsse("admin", A_PW, now + 25, 0, 0), B_INFO, NULL)), "200 OK");
+	check("#216 ... the accepted token's Created is remembered", tok_hw == now + 25);
+	time_hw = now + 5 * YEAR;                          /* stepped far ahead again, and back */
+	hw_save(1);
+	fkept = atoll(slurp(tf));
+	check("#216 ... and kept: a replay of it stays refused after a restart",
+	      fkept >= now + 25 && fkept <= (long long)time(NULL) + 25 && fkept < now + HW_BACK_S);
+	/* the clock stepped back by less than a day (ntpc, SetSystemDateAndTime): the mark, as before */
+	time_hw = now + 3600; hw_saved = now + 300;
+	hw_save(1);
+	snprintf(v, sizeof v, "%lld\n", now + 3600);
+	check("#216 a step back within a day: the mark is saved as before", !strcmp(slurp(tf), v));
+	tok_hw = hw_loaded = -1;
 	write_file(tf, "12x\n");
 	log_start();
 	seen_floor = -1;

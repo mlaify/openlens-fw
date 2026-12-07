@@ -1,6 +1,7 @@
 #!/bin/sh
 # udhcpc event script (BusyBox simple.script, trimmed): address, default route, DNS. The DNS
 # servers are net.dns's when it is set (net-up writes them to /run/net-dns, #80), else the lease's.
+# They go to /run/resolv.conf, where /etc/resolv.conf points.
 case "$1" in
 deconfig)
 	ifconfig "$interface" 0.0.0.0
@@ -12,8 +13,13 @@ bound|renew)
 		for r in $router; do route add default gw "$r" dev "$interface"; done
 	fi
 	[ -s /run/net-dns ] && read -r dns < /run/net-dns
-	: > /tmp/resolv.conf
-	for d in $dns; do echo "nameserver $d" >> /tmp/resolv.conf; done
+	# /run is root's (0755): a daemon user can't put a link or a file of its own in the way, as it
+	# could in /tmp (#214). Written beside it and renamed, so a reader never sees half a file.
+	R=${NET_RESOLV:-/run/resolv.conf}       # (NET_RESOLV: the host test's)
+	rm -f "$R.tmp"
+	for d in $dns; do echo "nameserver $d"; done > "$R.tmp"
+	chmod 644 "$R.tmp"
+	mv -f "$R.tmp" "$R"
 	logger -t udhcpc "$interface $ip"
 	;;
 esac

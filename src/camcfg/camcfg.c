@@ -24,7 +24,8 @@
  *                   list prints "N<TAB>type<TAB>SHA256:fingerprint<TAB>comment" per key, from 1
  *                   (# lines don't count); add reads one key line from stdin and prints its list
  *                   line; del N removes the Nth key
- *   camcfg [-d DIR] htdigest REALM OUTFILE   writes user:realm:MD5(user:realm:password) for
+ *   camcfg [-d DIR] htdigest REALM OUTFILE   (REALM: camera-rtsp; the web UI's "camera" is
+ *                                            refused, #212) writes user:realm:MD5(user:realm:password) for
  *                                            every user (rtspd -a), 0600, atomically; run as
  *                                            root, owned by OUTFILE's directory's owner
  *                                            (/run/cam: rtspd, Gate 3)
@@ -209,6 +210,10 @@
 #include "streamcfg.h"                 /* stream sizes, fps range */
 #include "tz.h"                        /* tz_valid */
 #include "../camnet.h"                 /* CAM_NET: NET_BASE, NET_MASK, CAM_NET_STR (a build setting) */
+
+#ifndef DO_SYNC
+#define DO_SYNC() sync()               /* the host tests: nothing (the whole host's sync can block) */
+#endif
 
 #define MAX_LINES 512
 #define MAX_LINE 512
@@ -1217,7 +1222,7 @@ static void users_changed(void)
 {
 	struct stat st;
 	if (!stat("/run/cam", &st) && S_ISDIR(st.st_mode)) {
-		if (cmd_htdigest("camera", "/run/cam/rtspd.htdigest"))
+		if (cmd_htdigest(RTSP_REALM, "/run/cam/rtspd.htdigest"))
 			fprintf(stderr, "camcfg: saved; /run/cam/rtspd.htdigest not updated\n");
 		else if (ctl_send("auth-reload\n", 0))
 			fprintf(stderr, "camcfg: saved; rtspd not reloaded (not running?)\n");
@@ -2552,7 +2557,7 @@ static int cmd_unlock(int argc, char **argv)
 	if (!bad && lock_dir() < 0) bad = fail("can't lock %s", dir);
 	if (bad) sodium_memzero(bk_plain, (size_t)pl);
 	else bad = bk_write_all(p_, n_, pl, &files);
-	sync();
+	DO_SYNC();
 #ifdef __linux__
 	if (mounted && umount(mnt)) fprintf(stderr, "camcfg: %s: can't unmount (the reboot will)\n", mnt);
 #endif
@@ -2576,6 +2581,8 @@ static int cmd_backup(int argc, char **argv)
 static int cmd_htdigest(const char *realm, const char *out)
 {
 	if (!valid_name(realm)) return fail("%s", "bad realm");
+	/* an HA1 is a login for its realm: the web UI's must never be in a file for rtspd (#212) */
+	if (!strcmp(realm, WEB_REALM)) return fail("%s", "that is the web UI's realm: use " RTSP_REALM);
 	if (load("users")) return fail("%s", "can't read users");
 	int n = nlines;
 	static char users[MAX_LINES][MAX_LINE];

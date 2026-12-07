@@ -108,21 +108,58 @@ int main(void)
 	printf("ok: SNTP: offset, short / origin / mode / stratum / leap / old time refused; receive "
 	       "time before the build, receive/transmit > 4 s apart, a result before the build refused\n");
 
-	/* Step guard: first sync since boot unrestricted, then a step over 1000 s needs a second
-	 * answer agreeing within 5 s */
+	/* Step guard: the first sync since boot is bounded by the firmware's date (#216), then a step
+	 * over 1000 s needs a second answer agreeing within 5 s */
 	struct in_addr A = { inet_addr("162.159.200.1") }, B = { inet_addr("162.159.200.123") };
+	char vp[512];
+	snprintf(vp, sizeof vp, "%s/test_ntpc.version", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	version_path = vp;
+	unlink(vp);
+	assert(fw_epoch() == E);                                 /* no version file: BUILD_EPOCH */
+	const struct { const char *v; double t; } fv[] = {
+		{ "20261206.1\n", 1796515200.0 }, { "20280229.3\n", 1835395200.0 }, { "20270101.0", 1798761600.0 },
+		{ "dev\n", E }, { "2026120.11\n", E }, { "20261306.1\n", E }, { "20261200.1\n", E },
+		{ "20200101.1\n", E }, { "202612061\n", E }, { "", E }, { "19990101.1\n", E },
+	};
+	for (size_t i = 0; i < sizeof fv / sizeof fv[0]; i++) {
+		f = fopen(vp, "w");
+		fputs(fv[i].v, f);
+		fclose(f);
+		assert(fw_epoch() == fv[i].t);
+	}
+	f = fopen(vp, "w");
+	fputs("20261206.1\n", f);
+	fclose(f);
+	const double FW = 1796515200.0, Y = 365 * 86400.0, boot = 1000.0;   /* the clock at boot: 1970 */
 	synced = 0; pending = 0;
-	assert(step_gate(-3 * 365 * 86400.0, A) == 1 && !pending);   /* first sync: anything */
-	synced = 1;
-	assert(step_gate(999.0, A) == 1 && step_gate(-1000.0, A) == 1 && !pending);
-	assert(step_gate(5000.0, A) == 0 && pending && pending_off == 5000.0 && pending_addr.s_addr == A.s_addr);
-	assert(step_gate(5004.0, B) == 1 && !pending);                /* confirmed */
-	assert(step_gate(-86400.0, A) == 0 && pending);               /* backwards too */
-	assert(step_gate(86400.0, B) == 0 && pending && pending_off == 86400.0 && pending_addr.s_addr == B.s_addr);
-	assert(step_gate(86406.0, A) == 0 && pending && pending_off == 86406.0);   /* 6 s off: held again */
-	assert(step_gate(86401.0, A) == 1 && !pending);               /* same address may confirm */
-	assert(step_gate(1e6, A) == 0 && step_gate(0.2, A) == 1 && !pending);  /* small one: drops it */
-	assert(step_gate(1e6, A) == 0 && step_gate(1e6, A) == 1);
+	assert(step_gate(-3 * Y, FW - 3 * Y, A) == 1 && !pending);        /* first sync: a result in the past */
+	assert(step_gate(FW + 30 * 86400.0 - boot, FW + 30 * 86400.0, A) == 1 && !pending);   /* a month on */
+	assert(step_gate(FW + FIRST_FAR_S - boot, FW + FIRST_FAR_S, A) == 1 && !pending);     /* the limit */
+	/* years ahead: held, and not applied by an answer that disagrees */
+	assert(step_gate(FW + 10 * Y - boot, FW + 10 * Y, A) == 0 && pending && pending_addr.s_addr == A.s_addr);
+	assert(step_gate(FW + 5 * Y - boot, FW + 5 * Y, B) == 0 && pending && pending_off == FW + 5 * Y - boot);
+	/* ... the real server at the next poll: applied, the held one dropped */
+	assert(step_gate(FW + 86400.0 - boot, FW + 86400.0, B) == 1 && !pending);
+	/* a firmware over 2 years old: the true time is held once, then confirmed (one poll later) */
+	assert(step_gate(FW + 3 * Y - boot, FW + 3 * Y, A) == 0 && pending);
+	assert(step_gate(FW + 3 * Y - boot + 0.3, FW + 3 * Y + 64.3, B) == 1 && !pending);
+	/* without a version file the bound is from BUILD_EPOCH */
+	unlink(vp);
+	assert(step_gate(E + FIRST_FAR_S - boot, E + FIRST_FAR_S, A) == 1 && !pending);
+	assert(step_gate(E + FIRST_FAR_S + 1 - boot, E + FIRST_FAR_S + 1, A) == 0 && pending);
+	pending = 0;
+	synced = 1;                                              /* after the first sync: by offset only */
+	const double R = FW + 86400.0;
+	assert(step_gate(999.0, R, A) == 1 && step_gate(-1000.0, R, A) == 1 && !pending);
+	assert(step_gate(999.0, FW + 10 * Y, A) == 1 && !pending);        /* (the result isn't looked at) */
+	assert(step_gate(5000.0, R, A) == 0 && pending && pending_off == 5000.0 && pending_addr.s_addr == A.s_addr);
+	assert(step_gate(5004.0, R, B) == 1 && !pending);                /* confirmed */
+	assert(step_gate(-86400.0, R, A) == 0 && pending);               /* backwards too */
+	assert(step_gate(86400.0, R, B) == 0 && pending && pending_off == 86400.0 && pending_addr.s_addr == B.s_addr);
+	assert(step_gate(86406.0, R, A) == 0 && pending && pending_off == 86406.0);   /* 6 s off: held again */
+	assert(step_gate(86401.0, R, A) == 1 && !pending);               /* same address may confirm */
+	assert(step_gate(1e6, R, A) == 0 && step_gate(0.2, R, A) == 1 && !pending);  /* small one: drops it */
+	assert(step_gate(1e6, R, A) == 0 && step_gate(1e6, R, A) == 1);
 	/* the confirmation goes to another address when there is one */
 	struct in_addr list[3] = { A, B, A };
 	int other;
@@ -147,7 +184,7 @@ int main(void)
 	unlink(mk);
 	mark_synced();                                           /* already synced: not written again */
 	assert(access(mk, F_OK) < 0);
-	printf("ok: step guard: first sync free, +-1000 s free, bigger held until a 2nd answer agrees "
+	printf("ok: step guard: first sync free up to 2 years past the firmware date, +-1000 s free, bigger held until a 2nd answer agrees "
 	       "within 5 s (another address first), marker for a respawn\n");
 
 	/* every A record of a reply, at most max */

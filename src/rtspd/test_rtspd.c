@@ -375,6 +375,62 @@ static int digest_req(char *out, size_t cap, const char *pw)
 			"realm=\"camera\",nonce=\"" TNONCE "\",uri=\"rtsp://c/\",response=\"%s\"\r\n\r\n", resp);
 }
 
+static int login(struct client *c, const char *pw);
+static void lockout_reset(void);
+
+/* #213: after auth-reload, a connection whose user is gone or has another password is closed;
+ * one whose user is unchanged, and one that hasn't logged in, stay. `path` is main's htdigest
+ * (admin:camera:secret) and is left as it was. */
+static void test_reload_revokes(const char *path)
+{
+	char out[256], l[32], h[33], old[33];
+	FILE *f;
+	drop_all();
+	lockout_reset();
+	md5_hex("admin:camera:secret", 19, old);
+	struct client *a = conn("192.0.2.31"), *b = conn("192.0.2.32");
+	assert(a && b && login(a, "secret") && a->authed && !strcmp(a->user, "admin") && !strcmp(a->ha1, old));
+	int ai = (int)(a - clients), bi = (int)(b - clients);
+	/* the same users again, and a new one added: nobody is closed */
+	md5_hex("bob:camera:hunter22", 19, h);
+	assert((f = fopen(path, "w")));
+	fprintf(f, "admin:camera:%s\nbob:camera:%s\n", old, h);
+	fclose(f);
+	strcpy(l, "auth-reload"); ctl_line(l, out, sizeof out);
+	assert(!strcmp(out, "ok\n") && a->fd >= 0 && a->authed && b->fd >= 0 && !gone(ai));
+	/* admin's password changed: its connection is closed, the one not logged in stays */
+	md5_hex("admin:camera:another1", 21, h);
+	assert((f = fopen(path, "w")));
+	fprintf(f, "admin:camera:%s\n", h);
+	fclose(f);
+	strcpy(l, "auth-reload"); ctl_line(l, out, sizeof out);
+	assert(!strcmp(out, "ok\n") && a->fd < 0 && gone(ai) && b->fd >= 0 && !gone(bi));
+	/* ... and the old password no longer logs in, the new one does */
+	assert(!login(b, "secret") && login(b, "another1") && b->authed);
+	/* admin removed (another user remains): closed */
+	md5_hex("bob:camera:hunter22", 19, h);
+	assert((f = fopen(path, "w")));
+	fprintf(f, "bob:camera:%s\n", h);
+	fclose(f);
+	strcpy(l, "auth-reload"); ctl_line(l, out, sizeof out);
+	assert(!strcmp(out, "ok\n") && b->fd < 0 && gone(bi));
+	/* a reload that fails keeps the users and closes nobody */
+	assert((f = fopen(path, "w")));
+	fprintf(f, "admin:camera:%s\n", old);
+	fclose(f);
+	strcpy(l, "auth-reload"); ctl_line(l, out, sizeof out);
+	struct client *c = conn("192.0.2.33");
+	assert(c && login(c, "secret"));
+	const char *keep = htdigest_path;
+	htdigest_path = "/nonexistent/htdigest";
+	strcpy(l, "auth-reload"); ctl_line(l, out, sizeof out);
+	assert(strstr(out, "kept old users") && c->fd >= 0 && c->authed);
+	htdigest_path = keep;
+	drop_all();
+	lockout_reset();
+	printf("ok: auth-reload closes the connections of removed users and changed passwords only (#213)\n");
+}
+
 /* c tries password pw: 1 if it got 200 OK (and is logged in) */
 static int login(struct client *c, const char *pw)
 {
@@ -1421,6 +1477,7 @@ int main(int argc, char **argv)
 	strcpy(l1, "frobnicate"); ctl_line(l1, out, sizeof out); assert(strstr(out, "err unknown command"));
 	htdigest_path = path;
 	strcpy(l1, "auth-reload"); ctl_line(l1, out, sizeof out); assert(!strcmp(out, "ok\n"));
+	test_reload_revokes(path);
 	strcpy(l1, "set image.contrast 40 x"); ctl_line(l1, out, sizeof out); assert(strstr(out, "err value"));
 	char bad[512];                       /* a reload from an unusable file keeps the old users */
 	snprintf(bad, sizeof bad, "%s.bad", path);

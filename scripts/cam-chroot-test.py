@@ -229,7 +229,7 @@ def main():
                   f"\"logread | grep camhttpd | tail -n 6\"", seconds=20)
         run(sock, "netstat -ltnp 2>/dev/null || netstat -ltn; netstat -lunp 2>/dev/null | grep 3702")
         tee("== NTP (#78): one poll of time.ntp (default time.cloudflare.com) with the stock DNS")
-        run(sock, f"cp /etc/resolv.conf {NR}/tmp/resolv.conf 2>/dev/null; date; "
+        run(sock, f"cp /etc/resolv.conf {NR}/run/resolv.conf 2>/dev/null; date; "
                   f"chroot {NR} /usr/sbin/ntpc -c /mnt/nand/cam/cam.conf -1 -v; echo ntpc=$?; date", seconds=20)
         tee(f"\n>>> ssh now: ssh root@{mp.HOST}   (compare the host key fingerprint with the sshd lines above;")
         tee(">>>   then try: id; ps; logread | tail; exit) and a password-only login must fail:")

@@ -48,6 +48,7 @@ pkg wrongns "$T/k" file "${H[@]}"
 pkg device "$T/k" cam-firmware magic=camfw1 device=OTHER part=rootfs version=20261024.1 "size=$SIZE" "sha256=$SHA" allow-downgrade=0
 pkg old "$T/k" cam-firmware magic=camfw1 device=MCA40E-IFADO part=rootfs version=20261023.1 "size=$SIZE" "sha256=$SHA" allow-downgrade=0
 pkg olddown "$T/k" cam-firmware magic=camfw1 device=MCA40E-IFADO part=rootfs version=20261001.1 "size=$SIZE" "sha256=$SHA" allow-downgrade=1
+pkg newdown "$T/k" cam-firmware magic=camfw1 device=MCA40E-IFADO part=rootfs version=20261024.1 "size=$SIZE" "sha256=$SHA" allow-downgrade=1
 pkg unknown "$T/k" cam-firmware "${H[@]}" extra=1
 # payloads other than the good one, each signed as is: pkgp NAME PAYLOAD
 pkgp() {
@@ -104,6 +105,22 @@ echo garbage > "$T/badversion"
 CU_VERSION=$T/none expect refused good "installed version unknown"
 CU_VERSION=$T/badversion expect refused good "installed version unknown"
 CU_VERSION=$T/none expect ok olddown
+# --no-downgrade (#217, what camhttpd's monitor passes): a package signed with allow-downgrade=1 is
+# refused whatever its version; one without it is judged as before
+nd() { # nd ok|refused FILE [reason-substring]
+	local out got
+	if out=$("$T/camupdate" --check --no-downgrade "$T/$2.camfw" 2>&1); then got=ok; else got=refused; fi
+	if [ "$got" != "$1" ] || { [ -n "${3:-}" ] && ! grep -q -- "$3" <<<"$out"; } ||
+	   grep -qE "Sanitizer|runtime error" <<<"$out"; then
+		echo "FAIL --no-downgrade $2: want $1${3:+ ($3)}, got: $out"; fail=1
+	else echo "ok   --no-downgrade $2: $(tail -1 <<<"$out")"; fi
+}
+expect ok newdown "downgrade allowed"
+nd refused olddown "signed to allow a downgrade"
+nd refused newdown "signed to allow a downgrade"
+nd ok good
+nd refused old "not newer"
+nd refused hdrtamper "bad signature"
 # a forged block naming the trusted key with a 2000-byte SSHSIG "reserved" field (Gate 3 review: it
 # overflowed the signed-data buffer before any crypto); with an empty one it parses to "bad signature"
 forge() { # forge RESERVED-LENGTH OUT
@@ -178,6 +195,22 @@ check "a test build won't install without its stand-ins" [ "$rc" = 1 ]
 inst
 check "written, verified, rebooted; the watchdog fed" eval '[ "$rc" = 3 ] && has "written and verified" && image && [ -s "$T/wdt" ] && clean'
 check "ran from a fresh 0700 directory, 0700 file" eval 'grep -qE "running from $TMPR/camupdate\.[A-Za-z0-9]{6}/camupdate\.run \(dir 700, file 700\)" <<<"$out"'
+# --no-downgrade on an install (#217): the flag survives the re-exec from RAM; a downgrade-signed
+# package writes nothing, the plain one is written as before
+insta() { # insta FILE ARGS...: install FILE.camfw with ARGS; sets rc and out
+	local f=$1; shift
+	head -c 262144 /dev/zero > "$T/mtd"; : > "$T/wdt"
+	rc=0; out=$(env CU_MTD="$T/mtd" CU_WATCHDOG="$T/wdt" CU_PROC="$T/proc0" CU_TMP="$TMPR" \
+		"$T/camupdate" "$@" "$T/$f.camfw" 2>&1) || rc=$?
+}
+insta newdown --no-downgrade
+check "--no-downgrade: a downgrade-signed package is refused, nothing written" eval '[ "$rc" = 1 ] && has "signed to allow a downgrade" && blank && [ ! -s "$T/wdt" ] && clean'
+insta olddown --no-downgrade
+check "--no-downgrade: ... an older one too" eval '[ "$rc" = 1 ] && has "signed to allow a downgrade" && blank && clean'
+insta good --no-downgrade
+check "--no-downgrade: a package without the flag is written and verified" eval '[ "$rc" = 3 ] && has "written and verified" && image && clean'
+insta newdown
+check "without --no-downgrade (SSH): a downgrade-signed package is still installed" eval '[ "$rc" = 3 ] && has "written and verified" && image && clean'
 check "the planted /tmp/camupdate.run not followed; the copy removed itself" \
 	eval '[ "$(cat "$T/victim")" = precious ] && [ "$(ls -A "$TMPR")" = camupdate.run ]'
 inst CU_FAIL_VERIFY=2

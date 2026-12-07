@@ -310,7 +310,9 @@ The root console closes at that reboot, so `open` it again before every run.
 for origin/BRANCH in its own worktree (default `../openlens-fw-bench`, so this checkout keeps its
 branch), with the next free version, and with `--install` installs on each camera in turn, asking
 first. Settings (cameras, signing key, stock rootfs, SSH options) in `bench-conf/bench.conf`: see
-the script's header.
+the script's header. The branch's code runs only inside the build containers: signing and archiving
+use this checkout's `make-update.sh` and `archive-release.sh` on the bench tree (`CAM_TREE`, #215),
+so keep this checkout on reviewed `main` when you run it.
 
 **A release is a build of main** (`scripts/bench-update.sh [--version YYYYMMDD.N] main`). Before any
 install, `scripts/archive-release.sh VERSION` checks the package as camupdate does (signature

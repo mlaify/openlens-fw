@@ -112,6 +112,12 @@ fi
 for k in accept_redirects=0 secure_redirects=0 send_redirects=0 accept_source_route=0 rp_filter=1; do
 	sysctl -w "net.ipv4.conf.eth0.$k" >/dev/null || logger -t rcS "sysctl net.ipv4.conf.eth0.$k failed"
 done
+# Links and files in sticky world-writable directories (/tmp): root doesn't follow another user's
+# symlink or open another user's file or FIFO there, and nobody hard-links what they can't write
+# (#214). Set one by one: a kernel without a key only logs it.
+for k in protected_symlinks=1 protected_hardlinks=1 protected_regular=2 protected_fifos=2; do
+	sysctl -w "fs.$k" >/dev/null 2>&1 || logger -t rcS "sysctl fs.$k failed (not in this kernel?)"
+done
 # Address, route, DNS and hostname from cam.conf's net.* settings (#80): DHCP by default; a static
 # address only after its ARP checks, a changed one reverted unless confirmed (net-up says how).
 /etc/init.d/net-up || logger -t rcS "net-up failed"

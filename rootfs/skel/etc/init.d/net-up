@@ -25,7 +25,7 @@ F=${DATA_FAILED:-/run/data-failed}
 S=${NET_STATUS:-/run/net-status}
 T=${NET_TRIAL:-/run/net-trial}
 N=${NET_DNS:-/run/net-dns}
-R=${NET_RESOLV:-/tmp/resolv.conf}
+R=${NET_RESOLV:-/run/resolv.conf}       # root's directory, not /tmp (#214); /etc/resolv.conf points here
 WAIT=${NET_CONFIRM_S:-600}
 GW_WAIT=${NET_GW_S:-60}
 IF=eth0
@@ -100,8 +100,10 @@ static_up() {
 		return 1
 	fi
 	rm -f "$N"
-	: > "$R"
-	for d in $dns; do echo "nameserver $d" >> "$R"; done
+	rm -f "$R.tmp"                         # beside it, then renamed: never through a link at $R
+	for d in $dns; do echo "nameserver $d"; done > "$R.tmp"
+	chmod 644 "$R.tmp"
+	mv -f "$R.tmp" "$R"
 	logger -t net "$IF $address netmask $netmask gateway $gateway (static)"
 	eff=static
 }

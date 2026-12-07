@@ -15,7 +15,9 @@ set -euo pipefail
 KEY=${1:?usage: make-update.sh SIGNING-KEY [--allow-downgrade]}
 DOWN=0
 [ "${2:-}" = "--allow-downgrade" ] && DOWN=1
-cd "$(dirname "$0")/.."
+# CAM_TREE: the tree with build/rootfs (bench-update.sh: its bench worktree, signed by the main
+# checkout's copy of this script, #215); default: the tree this script is in.
+cd "${CAM_TREE:-$(dirname "$0")/..}"
 RD=build/rootfs
 IMG=$RD/rootfs.sqfs
 refuse() { echo "REFUSED: $1. A bench image carries the builder's credentials and is never flashed (#128): build a release image (scripts/build-rootfs.sh without --bench)."; exit 1; }
