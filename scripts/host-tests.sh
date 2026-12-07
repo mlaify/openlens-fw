@@ -39,7 +39,8 @@ SODIUM_CFLAGS=$(pkg-config --cflags libsodium 2>/dev/null || echo -I/opt/homebre
 SODIUM_LIBS=$(pkg-config --libs libsodium 2>/dev/null || echo "-L/opt/homebrew/lib -lsodium")
 # camhttpd's test drives a host build of the real camcfg too (its socket parts need unix-socket
 # bind, which the agent sandbox refuses: they print "skip:" there; run this from a terminal)
-if clang -std=c11 $CAM_NET_CFLAGS -Isrc/rtspd -Isrc/camupdate $SODIUM_CFLAGS -o "$B/camcfg-host" src/camcfg/camcfg.c src/rtspd/auth.c $SODIUM_LIBS \
+# (-DDO_SYNC: no host-wide sync() from the tests; a stalled network share hangs it)
+if clang -std=c11 '-DDO_SYNC()=((void)0)' $CAM_NET_CFLAGS -Isrc/rtspd -Isrc/camupdate $SODIUM_CFLAGS -o "$B/camcfg-host" src/camcfg/camcfg.c src/rtspd/auth.c $SODIUM_LIBS \
 	>"$L/camcfg-host.build.log" 2>&1
 then export TEST_CAMCFG="$B/camcfg-host"
 else echo "FAIL camcfg-host (build, see $L/camcfg-host.build.log)"; fails=$((fails + 1)); fi

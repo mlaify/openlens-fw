@@ -2,7 +2,7 @@
 /*
  * camupdate: install an owner-signed rootfs into mtd2 (#104; design in docs/UPDATE-PATH.md).
  *
- *   camupdate [--check] [FILE|-]        read a .camfw package (stdin by default)
+ *   camupdate [--check] [--no-downgrade] [FILE|-]   read a .camfw package (stdin by default)
  *
  * Package: header text (key=value lines, ending with an empty line), the OpenSSH signature of
  * exactly those header bytes (armored "SSH SIGNATURE", namespace "cam-firmware", made with
@@ -12,6 +12,8 @@
  * part, payload SHA-256 and squashfs magic, size within mtd "rootfs", and the version: newer than
  * /etc/cam/version unless the signed header has allow-downgrade=1 (a missing or malformed
  * /etc/cam/version is refused the same way: no downgrade rule, no install). --check stops there.
+ * --no-downgrade refuses a package whose signed header has allow-downgrade=1, whatever its version
+ * (camhttpd's monitor passes it: the web UI never installs one, #217).
  * Bench images (#128): build-rootfs.sh --bench embeds the builder's credentials and appends a
  * trailer ("... BENCH IMAGE ...") after the squashfs. The payload must end at the squashfs's
  * bytes_used (superblock, u64 LE at 40) rounded up to 4 KiB, as mksquashfs pads it, so a bench
@@ -63,6 +65,7 @@
 
 static const char *keys_path = "/etc/cam/update-keys", *device_path = "/etc/cam/device",
 		  *version_path = "/etc/cam/version";
+static int no_downgrade;                 /* --no-downgrade */
 
 #define LOG(...) fprintf(stderr, __VA_ARGS__)
 
@@ -275,6 +278,11 @@ static int pkg_check(struct pkg *p, const char **why)
 	char dev[64], ver[32];
 	if (read_line_file(device_path, dev, sizeof dev) || strcmp(dev, p->h.device)) {
 		*why = "package is for another device";
+		return -1;
+	}
+	if (p->h.downgrade && no_downgrade) {
+		*why = "signed to allow a downgrade (allow-downgrade=1), which --no-downgrade refuses: the web UI "
+		       "doesn't install those, use SSH";
 		return -1;
 	}
 	/* without a readable installed version there is nothing to compare: refuse (it was skipped
@@ -653,8 +661,9 @@ int main(int argc, char **argv)
 #endif
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--check")) check = 1;
+		else if (!strcmp(argv[i], "--no-downgrade")) no_downgrade = 1;
 		else if (argv[i][0] == '-' && argv[i][1] && strcmp(argv[i], "-")) {
-			fprintf(stderr, "usage: %s [--check] [FILE|-]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--check] [--no-downgrade] [FILE|-]\n", argv[0]);
 			return 2;
 		} else file = argv[i];
 	}

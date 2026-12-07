@@ -126,7 +126,8 @@
   exposure_night, 4 / 2 for isp_gain_day_max / _night_max, else 0). `camcfg ctl get` shows the
   live values. `camcfg ctl` exits 0 when rtspd's reply ends in a line `ok` or `ok …` (the
   snapshot's `ok <bytes>`), else 1 ("no ok from rtspd"). `camcfg user …` regenerates
-  `/run/cam/rtspd.htdigest` and sends `auth-reload`.
+  `/run/cam/rtspd.htdigest` (realm `camera-rtsp`, never the web UI's `camera`: #212) and sends
+  `auth-reload`.
 
 ## Time zone (`time.tz`)
 - **Key:** `time.tz` in `cam.conf`, a POSIX TZ string [`UTC0`], set from the web UI's Time page

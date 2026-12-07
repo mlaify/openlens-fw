@@ -55,6 +55,8 @@ payload: the squashfs image (rootfs.sqfs), `size` bytes
    the signed header says `allow-downgrade=1`. A missing or malformed `/etc/cam/version` (not
    `YYYYMMDD.N`) is refused too unless the header says `allow-downgrade=1`: no installed version,
    no downgrade rule (Gate 3 review).
+   With `--no-downgrade` (what the web UI's monitor passes, #217) a package whose header says
+   `allow-downgrade=1` is refused whatever its version.
 6. **`--check`** stops here and prints the verdict (no write). The web UI and SSH use this first.
 7. **Write:**
    - re-exec `camupdate` from a tmpfs copy: `/tmp/camupdate.XXXXXX/camupdate.run`, in a fresh
@@ -96,10 +98,11 @@ payload: the squashfs image (rootfs.sqfs), `size` bytes
      and `MemAvailable` (twice the file plus 2 MiB) before it reads a byte. It streams the body
      into `/run/fw/upload.camfw`: a tmpfs of its own (rcS, 0700, 6 MiB), so `/tmp` keeps room for
      `camupdate.run`.
-  2. **Check:** `camupdate --check /run/fw/upload.camfw` (fork/exec, no shell, `PATH` only),
+  2. **Check:** `camupdate --check --no-downgrade` on `/run/fw/upload.camfw` (fork/exec, no shell, `PATH` only),
      beside camhttpd's loop. REFUSED deletes the file and shows camupdate's reason. A package
      signed with `allow-downgrade=1` is refused too (the owner's decision, 2026-10-24): downgrades
-     go over SSH only.
+     go over SSH only. The install runs with `--no-downgrade` too, so the rule holds in the
+     monitor's `camupdate`, not only in the worker (#217).
   3. **Show:** the installed version beside the new version, device, signer and size.
   4. **Confirm:** a tick box and a form bound to that upload (a random id, the uploading admin,
      the SHA-1 taken while it streamed in).

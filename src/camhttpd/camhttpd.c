@@ -112,6 +112,9 @@
 #ifndef CAMCFG_EXEC
 #define CAMCFG_EXEC camcfg_exec        /* ... and for its user and sshkey commands */
 #endif
+#ifndef DO_SYNC
+#define DO_SYNC() sync()               /* the host test: nothing (the whole host's sync can block) */
+#endif
 #ifndef DO_REBOOT
 #define DO_REBOOT() reboot(RB_AUTOBOOT)
 #endif
@@ -166,7 +169,7 @@
 #define FAIL_WINDOW 60
 #define GOOD_KEEP 600                  /* s a successful login exempts its address from FAIL_GLOBAL */
 #define FUTURE_MAX 30                  /* s a UsernameToken Created may be ahead of the camera */
-#define REALM "camera"                 /* same realm as rtspd */
+#define REALM WEB_REALM                /* not rtspd's: its HA1s must not work here (auth.h, #212) */
 #define MODEL "IPC-D240W-S"
 #define NTP_MAX 3                      /* servers in time.ntp */
 #define NTP_DEFAULT "time.cloudflare.com"
@@ -1170,9 +1173,18 @@ static int clock_valid(long long now)
  * next tokens work once the clock has passed it again (Digest works meanwhile). The mark is saved
  * to TIME_FLOOR at most once an hour (NAND wear) and at a clean exit or reboot, and read at start
  * as a floor, so a respawn or a reboot doesn't forget it (up to an hour of it, after a crash or a
- * power cut). */
+ * power cut).
+ *
+ * A mark the clock has fallen more than HW_BACK_S behind isn't what TIME_FLOOR keeps (#216): a
+ * spoofed NTP answer years ahead would otherwise refuse every UsernameToken across reboots until
+ * the file was deleted over SSH. What is kept then is the latest of the current clock, the Created
+ * of the newest token accepted since the start (tok_hw: every token a replay could use is at or
+ * before it) and the floor read at the start (hw_loaded: earlier runs' tokens), also when that is
+ * lower than what is in the file. The mark in memory is unchanged: tokens stay refused until
+ * camhttpd restarts. A file that already held the far mark at the start stays (hw_loaded). */
 #define FLOOR_SAVE_S 3600
-static long long time_hw = -1, hw_saved = -1;
+#define HW_BACK_S 86400                /* ntpc's corrections are seconds; a day behind: a wrong mark */
+static long long time_hw = -1, hw_saved = -1, hw_loaded = -1, tok_hw = -1;
 static time_t hw_saved_at;             /* mono s of the last save (or of the start) */
 
 static void clock_hw(long long now)
@@ -1180,16 +1192,33 @@ static void clock_hw(long long now)
 	if (now > time_hw) time_hw = now;
 }
 
-/* TIME_FLOOR = time_hw, if it moved and the clock is set: at most every FLOOR_SAVE_S, or now. */
+/* What TIME_FLOOR keeps at wall-clock second `now`: the mark, or see HW_BACK_S above. */
+static long long hw_keep(long long now)
+{
+	if (now < build_epoch || time_hw - now <= HW_BACK_S) return time_hw;
+	long long k = now;
+	if (tok_hw > k) k = tok_hw;
+	if (hw_loaded > k) k = hw_loaded;
+	return k < time_hw ? k : time_hw;
+}
+
+/* TIME_FLOOR = hw_keep(), if it moved and the clock is set: at most every FLOOR_SAVE_S, or now. */
 static void hw_save(int now_too)
 {
 	char p[300], v[24];
 	time_t m = mono();
-	if (time_hw <= hw_saved || time_hw < build_epoch || (!now_too && m - hw_saved_at < FLOOR_SAVE_S)) return;
+	long long k = hw_keep(time(NULL));
+	int far = k < time_hw;                              /* then k may be below what the file holds */
+	static int far_logged;
+	if (far ? k == hw_saved : k <= hw_saved) return;
+	if (time_hw < build_epoch || k < build_epoch || (!now_too && m - hw_saved_at < FLOOR_SAVE_S)) return;
+	if (far && !far_logged++)
+		LOG("%s: the clock is over a day behind its mark (a wrong time was set earlier): keeping %lld, not %lld\n",
+		    TIME_FLOOR, k, time_hw);
 	hw_saved_at = m;
-	hw_saved = time_hw;
+	hw_saved = k;
 	data_path(TIME_FLOOR, p, sizeof p);
-	int n = snprintf(v, sizeof v, "%lld\n", time_hw);
+	int n = snprintf(v, sizeof v, "%lld\n", k);
 	if (file_put(p, v, (size_t)n)) LOG("%s: %s (the UsernameToken floor isn't kept over a restart)\n", p, strerror(errno));
 }
 
@@ -1210,7 +1239,7 @@ static void hw_load(void)
 	long long t = atoll(v);
 	if (t > seen_floor) seen_floor = t;
 	clock_hw(t);
-	hw_saved = t;
+	hw_saved = hw_loaded = t;
 }
 
 /* 0 new (now recorded), 1 a replay, -1 no room (the cache, the user's share or its role's) */
@@ -1270,6 +1299,7 @@ static int wsse_auth(const char *h, const char *he, char *who, size_t cap)
 	sha1_final(&s, want);
 	if (!ct_eq(want, got, 20) || !u) return A_WRONG;
 	if (replayed(nraw, (size_t)nn, c, now, (int)(u - musers), u->role)) return A_REFUSED;
+	if (c > tok_hw) tok_hw = c;                         /* hw_keep: what a replay could reach */
 	return u->role;
 }
 
@@ -6358,7 +6388,9 @@ static void upd_verdict(int st, int timeout)
 	int ok = !timeout && WIFEXITED(st) && !WEXITSTATUS(st) && !upd_parse_ok(upd.text);
 	if (ok && upd.downgrade) {
 		/* the owner's decision: the web UI never installs a package signed to allow a downgrade
-		 * (no rollback is planned); camupdate over SSH still takes one */
+		 * (no rollback is planned); camupdate over SSH still takes one. The monitor runs camupdate
+		 * with --no-downgrade (#217), so the real one answers REFUSED before this; kept as a
+		 * second check */
 		fw_version(installed, sizeof installed);
 		snprintf(why, sizeof why, "version %s is signed to allow a downgrade (installed: %s); the web UI "
 			 "doesn't install those, use SSH", upd.version, installed);
@@ -8698,8 +8730,8 @@ static void disco_read(void)
  *   settime      seconds microseconds       admin     settimeofday, then the replay floor
  *   reboot                                  admin     the floor saved, sync, reboot
  *   upd-begin                               admin     pins the grant for the upload's check
- *   upd-check                               admin     camupdate --check - (the upload as stdin): a socket
- *   upd-install                             admin     camupdate -, detached: a pipe for its end
+ *   upd-check                               admin     camupdate --check --no-downgrade - (the upload as stdin): a socket
+ *   upd-install                             admin     camupdate --no-downgrade -, detached: a pipe for its end
  *   claim        peer name password key     -         unclaimed, the window, a rate: camcfg claim
  *   recover      peer name code password    -         lockout, the window, a rate: camcfg recover
  *   conf                                    -         cam.conf, open for reading (an fd)
@@ -8927,7 +8959,7 @@ static int mon_reboot(char *t, size_t cap, size_t *tn)
 {
 	clock_hw(time(NULL));
 	hw_save(1);
-	sync();
+	DO_SYNC();
 	if (DO_REBOOT()) return say(t, cap, tn, -1, "%s", strerror(errno));
 	return say(t, cap, tn, 0, "");
 }
@@ -8975,7 +9007,7 @@ static void upd_runner(int in, int out)
 		dup2(a[1], 1);
 		dup2(a[1], 2);
 		for (int i = 3; i < 1024; i++) close(i);
-		char *const argv[] = { "camupdate", "--check", "-", NULL };
+		char *const argv[] = { "camupdate", "--check", "--no-downgrade", "-", NULL };
 		execve(CAMUPDATE, argv, clean_env);
 		_exit(127);
 	}
@@ -9044,7 +9076,8 @@ static int mon_upd_check(char *t, size_t cap, size_t *tn, int *rfd)
 	return say(t, cap, tn, 0, "");
 }
 
-/* upd-install: camupdate - with the upload on its stdin, detached: double fork and setsid, so
+/* upd-install: camupdate --no-downgrade - with the upload on its stdin, detached (--no-downgrade: the
+ * rule is enforced here and in camupdate, not only by the worker's verdict, #217): double fork and setsid, so
  * neither camhttpd nor camhttpd-run is its ancestor (camupdate would spare them and leave them
  * running from the flash it rewrites); it SIGSTOPs us with everything else. Its stdio go to UPD_LOG
  * (the worker's, which reads its last line if it ends without a reboot). The reply: its pid, and
@@ -9073,7 +9106,7 @@ static int mon_upd_install(char *t, size_t cap, size_t *tn, int *rfd)
 			for (int i = 3; i < 1024; i++)
 				if (i != ep[1]) close(i);
 			fcntl(ep[1], F_SETFD, 0);          /* kept across exec: the pipe's write end */
-			char *const argv[] = { "camupdate", "-", NULL };
+			char *const argv[] = { "camupdate", "--no-downgrade", "-", NULL };
 			execve(CAMUPDATE, argv, clean_env);
 			_exit(127);
 		}

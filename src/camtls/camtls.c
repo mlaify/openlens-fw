@@ -19,7 +19,8 @@
  * with no capabilities (src/rtspd/drop.h), checks setuid(0) fails, writes READYFILE and serves.
  * Exit 3 means "renew and restart me" (camtls-run, root, runs camcfg tls renew): eth0's IPv4
  * (checked at start and every 60 s) differs from the certificate's IP SAN, or the certificate
- * ends within 30 days (at start and hourly; not while the clock is unset, before BUILD_EPOCH).
+ * ends within 30 days or isn't valid yet (the clock is before its notBefore, #216), at start and
+ * hourly; not while the clock is unset, before BUILD_EPOCH.
  * check also says renew for a leaf whose subject isn't LEAF_CN's (#202): camtls-run renews it.
  *
  * TLS: server only; 1.2 and 1.3; TLS 1.3 ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM and TLS 1.2
@@ -193,6 +194,7 @@ static mbedtls_pk_context own_key;
 static mbedtls_ssl_ticket_context tickets;
 static uint32_t cert_ip;               /* the server certificate's IP SAN (host order), 0 if none */
 static long long cert_not_after;       /* its notAfter, seconds since 1970 */
+static long long cert_not_before;      /* its notBefore */
 
 #ifdef CAMTLS_TEST
 static int test_ctl_fd = -1;           /* the test's control socket: connections arrive on it */
@@ -321,6 +323,11 @@ static const char *need_renew(long long wall, int have_ip, uint32_t ip, char *wh
 		snprintf(why, cap, "%s is %s, the certificate names %s", IFNAME, a, b);
 		return why;
 	}
+	if (wall >= BUILD_EPOCH && wall < cert_not_before) {      /* made while the clock was ahead (#216) */
+		fmt_time(cert_not_before, 1, t, sizeof t);
+		snprintf(why, cap, "the certificate isn't valid before %s (the clock was ahead when it was made)", t);
+		return why;
+	}
 	if (wall >= BUILD_EPOCH && cert_not_after - wall < RENEW_BEFORE_S) {
 		fmt_time(cert_not_after, 1, t, sizeof t);
 		snprintf(why, cap, "the certificate ends %s (renewal is due 30 days before)", t);
@@ -393,6 +400,7 @@ static int tls_init(const char *key, const char *cert, int any_cert)
 	crt_sans(&own_crt, &cert_ip, &nip, &nother);
 	if (!any_cert && nip != 1) { LOG("%s: not one IPv4 subjectAltName\n", cert); return -1; }
 	cert_not_after = x509_epoch(&own_crt.valid_to);
+	cert_not_before = x509_epoch(&own_crt.valid_from);
 
 	mbedtls_ssl_config_init(&conf);
 	r = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,

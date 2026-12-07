@@ -166,6 +166,54 @@ class NetUp(unittest.TestCase):
         s = self.stat()
         self.assertEqual((s["configured"], s["mode"], s["state"]), ("static", "static", "ok"))
 
+    def test_resolv_not_written_through_a_link(self):
+        """#214: a link (or another user's file) already at the resolv.conf path isn't written through:
+        the file is made beside it and renamed over it."""
+        victim = os.path.join(self.d, "victim")
+        with open(victim, "w") as f:
+            f.write("keep\n")
+        os.symlink(victim, self.resolv)
+        self.set(*self.STATIC)
+        self.net_up()
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep\n")
+        self.assertFalse(os.path.islink(self.resolv))
+        with open(self.resolv) as f:
+            self.assertEqual(f.read(), "nameserver 192.0.2.1\nnameserver 1.1.1.1\n")
+        self.assertEqual(os.stat(self.resolv).st_mode & 0o777, 0o644)
+        self.assertFalse(os.path.exists(self.resolv + ".tmp"))
+
+    def udhcpc_script(self, event, **env):
+        e = {"PATH": self.bin + ":/usr/bin:/bin", "NET_RESOLV": self.resolv, "interface": "eth0"}
+        e.update(env)
+        r = subprocess.run(["/bin/sh", os.path.join(os.path.dirname(NET_UP), "..", "udhcpc.script"), event],
+                           env=e, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_udhcpc_script_resolv(self):
+        """The lease's DNS servers, written the same way (#214): not through a link, 0644, replaced
+        whole at a renew."""
+        victim = os.path.join(self.d, "victim")
+        with open(victim, "w") as f:
+            f.write("keep\n")
+        os.symlink(victim, self.resolv)
+        # the script deletes default routes until that fails: this route has none to delete
+        stub(self.bin, "route", 'echo "route $*" >> "%s"\n[ "$1" != del ]\n' % self.log)
+        self.udhcpc_script("bound", ip="192.0.2.50", subnet="255.255.255.0", router="192.0.2.1",
+                           dns="192.0.2.53 192.0.2.54")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep\n")
+        self.assertFalse(os.path.islink(self.resolv))
+        with open(self.resolv) as f:
+            self.assertEqual(f.read(), "nameserver 192.0.2.53\nnameserver 192.0.2.54\n")
+        self.assertEqual(os.stat(self.resolv).st_mode & 0o777, 0o644)
+        self.udhcpc_script("renew", ip="192.0.2.50", subnet="255.255.255.0", router="192.0.2.1", dns="192.0.2.99")
+        with open(self.resolv) as f:
+            self.assertEqual(f.read(), "nameserver 192.0.2.99\n")
+        c = self.calls()
+        self.assertIn("ifconfig eth0 192.0.2.50 netmask 255.255.255.0", c)
+        self.assertIn("route add default gw 192.0.2.1 dev eth0", c)
+
     def test_static_waits_for_carrier(self):
         self.set(*self.STATIC)
         self.confirm()

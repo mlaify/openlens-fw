@@ -161,6 +161,13 @@ int auth_skipped(void) { return nskipped; }
 int auth_enabled(void) { return nusers > 0; }
 const char *auth_realm(void) { return realm; }
 
+const char *auth_ha1(const char *user)
+{
+	for (int i = 0; i < nusers; i++)
+		if (!strcmp(users[i].user, user)) return users[i].ha1;
+	return NULL;
+}
+
 /* Value of a Digest parameter (quoted or not) from an Authorization header value. */
 static int param(const char *h, const char *name, char *out, size_t cap)
 {

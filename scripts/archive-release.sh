@@ -42,7 +42,8 @@ done
 [[ "$VERSION" =~ ^[0-9]{8}\.[0-9]{1,6}$ ]] || { echo "VERSION must be YYYYMMDD.N" >&2; usage; }
 
 die() { echo "archive-release: $*" >&2; exit 1; }
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# CAM_TREE: the tree that was built (bench-update.sh: its bench worktree, #215); default: this script's
+ROOT=$(cd "${CAM_TREE:-$(dirname "$0")/..}" && pwd)
 cd "$ROOT"
 case $DIR in /*) ;; *) DIR=$ROOT/$DIR ;; esac
 TAG=v$VERSION

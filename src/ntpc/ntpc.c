@@ -17,12 +17,17 @@
  * success, then every 1024 s.
  *
  * Plain NTP is unauthenticated: someone on the path (spoofed DNS from DHCP, ARP) can move the
- * clock. The first sync since boot is unrestricted (no RTC: the clock starts at a fixed old
- * time). After it (this process, or SYNCED_PATH left by an earlier ntpc this boot), a step over
+ * clock. The first sync since boot has no old clock to compare with (no RTC: the clock starts at
+ * a fixed old time), so it is bounded by the firmware's own date (#216): the later of BUILD_EPOCH
+ * and the date in /etc/cam/version (YYYYMMDD.N). A first answer more than FIRST_FAR_S after that
+ * is held like a big step below; anything earlier is applied at once. After the first sync (this
+ * process, or SYNCED_PATH left by an earlier ntpc this boot), a step over
  * GUARD_S either way is held, not applied, until the next poll (64 s later; a fresh query, to
  * another address when DNS or time.ntp gives one) agrees within AGREE_S. That stops a one-off
- * spoofed reply; an attacker who stays on the path for both answers still wins. NTS would fix
- * that; it's a TLS client, too big for now.
+ * spoofed reply (a first one too, when it is years ahead); an attacker who stays on the path for
+ * both answers still wins, and so does a first answer inside FIRST_FAR_S. NTS would fix
+ * that; it's a TLS client, too big for now. A camera whose firmware is older than FIRST_FAR_S
+ * sets its clock one poll later at every boot.
  *
  * Not root (Gate 3): with -U, ntpc opens /dev/urandom (root's under mdev) and leaves root for that
  * user before the first poll, keeping CAP_SYS_TIME only (settimeofday, adjtime; drop.h); it binds
@@ -59,6 +64,7 @@
 #define SERVER_HOLD_S 4.0              /* a server's receive and transmit stamps: ms apart */
 #define GUARD_S 1000.0                 /* after the first sync, a bigger step needs a 2nd answer */
 #define AGREE_S 5.0                    /* ... agreeing this closely */
+#define FIRST_FAR_S (2 * 365 * 86400.0) /* the first sync: this far past the firmware's date needs one too */
 #define MAX_ADDRS 4                    /* A records kept per server name */
 #define POLL_FAST 64
 #define POLL_SLOW 1024
@@ -66,6 +72,7 @@
 
 static const char *conf_path = "/mnt/nand/cam/cam.conf", *resolv_path = "/etc/resolv.conf";
 static const char *synced_path = "/run/ntpc/synced";   /* SYNCED_PATH; tmpfs: gone next boot */
+static const char *version_path = "/etc/cam/version";  /* YYYYMMDD.N: the firmware's date */
 static int verbose;
 static int synced;                     /* the clock has been set since boot */
 static int pending;                    /* a step over GUARD_S waiting for a second answer */
@@ -269,13 +276,36 @@ static int sntp_check(const uint8_t *r, int n, uint64_t xmt, double t1, double t
 	return 0;
 }
 
-/* Whether to apply a good offset `off` from `addr` now (1) or hold it (0): the first sync since
- * boot and any step up to GUARD_S go through; after the first sync a bigger one goes through only
+/* The firmware's date, seconds since 1970: the later of BUILD_EPOCH and 00:00 UTC of the day in
+ * version_path ("YYYYMMDD.N", what build-rootfs.sh writes; anything else, a dev build: BUILD_EPOCH). */
+static double fw_epoch(void)
+{
+	char v[16] = "";
+	double e = (double)BUILD_EPOCH;
+	FILE *f = fopen(version_path, "r");
+	if (!f) return e;
+	size_t n = fread(v, 1, sizeof v - 1, f);
+	fclose(f);
+	v[n] = 0;
+	if (strspn(v, "0123456789") != 8 || v[8] != '.') return e;
+	long long y = (v[0] - '0') * 1000 + (v[1] - '0') * 100 + (v[2] - '0') * 10 + (v[3] - '0');
+	long long m = (v[4] - '0') * 10 + (v[5] - '0'), d = (v[6] - '0') * 10 + (v[7] - '0');
+	if (y < 2025 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) return e;
+	y -= m <= 2;                                    /* days from civil (proleptic Gregorian) */
+	long long era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+	double t = (double)(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) * 86400.0;
+	return t > e ? t : e;
+}
+
+/* Whether to apply a good offset `off` from `addr` now (1) or hold it (0); `result` is the time it
+ * would set. The first sync since boot goes through unless its result is over FIRST_FAR_S past the
+ * firmware's date; after it any step up to GUARD_S goes through. Anything else goes through only
  * when it agrees within AGREE_S with the one held from the previous poll, else it is held. */
-static int step_gate(double off, struct in_addr addr)
+static int step_gate(double off, double result, struct in_addr addr)
 {
 	double big = off < 0 ? -off : off, d = off - pending_off;
-	if (!synced || big <= GUARD_S || (pending && (d < 0 ? -d : d) <= AGREE_S)) {
+	int small = synced ? big <= GUARD_S : result <= fw_epoch() + FIRST_FAR_S;
+	if (small || (pending && (d < 0 ? -d : d) <= AGREE_S)) {
 		pending = 0;
 		return 1;
 	}
@@ -366,8 +396,9 @@ static int __attribute__((unused)) poll_once(void)
 			inet_ntop(AF_INET, &a[i], ip, sizeof ip);
 			if (sntp(a[i], &off, &why)) { LOG("ntpc: %s (%s): %s\n", srv[i], ip, why); continue; }
 			if (verbose) LOG("ntpc: %s (%s): offset %+.3f s\n", srv[i], ip, off);
-			if (!step_gate(off, a[i])) {
-				LOG("ntpc: %s (%s): step %+.0f s held until the next poll agrees\n", srv[i], ip, off);
+			if (!step_gate(off, now_real() + off, a[i])) {
+				LOG("ntpc: %s (%s): %s %+.0f s held until the next poll agrees\n", srv[i], ip,
+				    synced ? "step" : "first sync, years past the firmware's date:", off);
 				return 1;
 			}
 			if (apply(off)) return -1;

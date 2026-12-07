@@ -23,7 +23,7 @@ mk() {
 	echo MCA40E-IFADO > "$T/r/etc/cam/device"
 	printf 'ELF\0\0-----BEGIN OPENSSH PRIVATE KEY-----\0admin:admin:x\0' > "$T/r/usr/sbin/prog"
 	ln -s /mnt/nand/cam/ssh "$T/r/root/.ssh"
-	ln -s /tmp/resolv.conf "$T/r/etc/resolv.conf"
+	ln -s /run/resolv.conf "$T/r/etc/resolv.conf"
 }
 expect() { # expect pass|fail what [reason-substring]
 	local out got

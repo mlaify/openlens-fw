@@ -65,8 +65,8 @@ The worker never holds a password, an HA1, a recovery hash or the Digest nonce s
   | `net show/set/confirm/revert` + mode, address, gateway, dns, hostname | admin | `camcfg -d DIR net ACTION`, with `KEY=VALUE` for each value given (set needs a mode; the others take none) (#80) |
   | `settime SECS USEC` | admin | `settimeofday`, then the replay floor as today |
   | `reboot` | admin | `sync`, `reboot` |
-  | `upd-check` | admin | opens `/run/fw/upload.camfw` with `O_NOFOLLOW`; regular file, ≤ 5 MiB; runs `camupdate --check -` with it as stdin |
-  | `upd-install` | admin | the same fd discipline, `camupdate -` detached as today |
+  | `upd-check` | admin | opens `/run/fw/upload.camfw` with `O_NOFOLLOW`; regular file, ≤ 5 MiB; runs `camupdate --check --no-downgrade -` with it as stdin |
+  | `upd-install` | admin | the same fd discipline, `camupdate --no-downgrade -` detached as today (#217: the monitor's install refuses a downgrade-signed package itself) |
   | `claim NAME` + stdin | none: monitor checks unclaimed and the 30-min window | `camcfg claim` |
   | `recover [NAME]` + stdin | none: monitor checks the window and its own rate limit | `camcfg recover` |
   | `conf` | none | `cam.conf`'s text (settings only, no secrets) |

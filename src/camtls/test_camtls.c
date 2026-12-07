@@ -833,6 +833,16 @@ static void t_renew(void)
 	CHECK(need_renew(cert_not_after - 29 * 86400LL, 1, ip, why, sizeof why), "29 days left: renew");
 	CHECK(!need_renew(BUILD_EPOCH - 1, 1, ip, why, sizeof why), "clock unset: keep");
 	CHECK(!need_renew(cert_not_after - 31 * 86400LL, 1, ip, why, sizeof why), "31 days left: keep");
+	/* #216: a leaf made while the clock was ahead isn't valid yet once the clock is right */
+	CHECK(cert_not_before > BUILD_EPOCH && cert_not_before < cert_not_after, "certificate's notBefore read");
+	CHECK(need_renew(cert_not_before - 1, 1, ip, why, sizeof why) && strstr(why, "isn't valid before"),
+	      "the clock before notBefore: renew (%s)", why);
+	CHECK(!need_renew(cert_not_before, 1, ip, why, sizeof why), "the clock at notBefore: keep");
+	long long nb = cert_not_before;
+	cert_not_before = BUILD_EPOCH + 86400;
+	CHECK(!need_renew(BUILD_EPOCH - 1, 1, ip, why, sizeof why), "... clock unset: keep, whatever notBefore is");
+	CHECK(need_renew(BUILD_EPOCH, 1, ip, why, sizeof why) != NULL, "... clock just set, a day before notBefore: renew");
+	cert_not_before = nb;
 }
 
 static void t_ca_parse(const char *dir)

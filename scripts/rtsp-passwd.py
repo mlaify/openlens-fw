@@ -5,7 +5,7 @@
   python3 scripts/rtsp-passwd.py [USER] [--role admin|operator|viewer] [--file PATH]
 
 Prompts for the password (not echoed) and writes, in ~/.config/cam-firmware-dev/:
-  rtspd.htdigest  "user:camera:HA1" (MD5(user:realm:password)): rtspd -a for bench runs next to the
+  rtspd.htdigest  "user:camera-rtsp:HA1" (MD5(user:realm:password)): rtspd -a for bench runs next to the
                   stock userland (scripts/cam-run-rtspd.py --auth)
   users.seed      "user:role:password": the accounts a bench image (scripts/build-rootfs.sh --bench)
                   seeds for the RAM chroot test. It holds the password itself, because ONVIF
@@ -22,7 +22,7 @@ import getpass
 import hashlib
 import os
 
-REALM = "camera"
+REALM = "camera-rtsp"   # rtspd's realm, not the web UI's "camera" (#212)
 
 
 def password_problem(user, pw):

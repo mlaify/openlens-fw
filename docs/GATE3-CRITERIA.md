@@ -63,7 +63,8 @@ test now.
 - [ ] UsernameToken replay across a reboot is refused (the clock is unset until NTP; tokens from
   before the start are refused), and so is one after the clock is stepped back (camhttpd's
   high-water mark, kept in DATA). ntpc refuses replies before the build time and holds a step over
-  1000 s until a second reply agrees.
+  1000 s until a second reply agrees; the first sync since boot is held the same way when it is
+  over 2 years past the firmware's date (#216).
 
 ## 3. Robustness
 - [ ] Host tests pass under ASan/UBSan for rtspd, camhttpd, ntpc and camupdate, including their

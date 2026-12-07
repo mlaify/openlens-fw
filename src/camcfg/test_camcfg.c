@@ -50,6 +50,7 @@
  * second change, revert puts them back, confirm drops them, setting them again ends the wait; net
  * show's lines, and exit 1 for hand-edited settings outside the range or too long.
  */
+#define DO_SYNC() ((void)0)             /* not the host's sync(): a stalled share hangs it for good */
 #define main camcfg_main
 #include "camcfg.c"
 #undef main
@@ -327,23 +328,34 @@ static void test_passwords(void)
 	check("role change keeps the password", run_cc(NULL, out, sizeof out, "user", "role", "alice", "admin", NULL) == 0);
 	slurp(path, users, sizeof users);
 	check("... (colons and all)", !strcmp(users, "alice:admin:" P64 "\n"));
-	check("htdigest", run_cc(NULL, out, sizeof out, "htdigest", "camera", hd, NULL) == 0);
+	/* #212: rtspd's file has its own realm; the web UI's is refused, and no HA1 in the file is the
+	 * one camhttpd's Digest check would compute for that user */
+	check("htdigest with the web UI's realm is refused", run_cc(NULL, out, sizeof out, "htdigest", WEB_REALM, hd, NULL) != 0 &&
+	      access(hd, F_OK) != 0);
+	check("htdigest", run_cc(NULL, out, sizeof out, "htdigest", RTSP_REALM, hd, NULL) == 0);
+	{
+		char file[1024], web[33];
+		slurp(hd, file, sizeof file);
+		snprintf(tmp, sizeof tmp, "alice:" WEB_REALM ":%s", P64);
+		md5_hex(tmp, strlen(tmp), web);
+		check("... holds no HA1 that works for the web UI", !strncmp(file, "alice:" RTSP_REALM ":", 18) && !strstr(file, web));
+	}
 	check("rtspd loads it", !auth_load(hd) && auth_enabled());
 	/* rtspd's Digest check (auth.c), the response computed from the raw password */
-	snprintf(tmp, sizeof tmp, "alice:camera:%s", P64);
+	snprintf(tmp, sizeof tmp, "alice:" RTSP_REALM ":%s", P64);
 	md5_hex(tmp, strlen(tmp), ha1);
 	md5_hex("DESCRIBE:rtsp://cam/", 20, ha2);
 	snprintf(tmp, sizeof tmp, "%s:0123456789abcdef:00000001:c0ffee:auth:%s", ha1, ha2);
 	md5_hex(tmp, strlen(tmp), resp);
-	snprintf(authz, sizeof authz, "Digest username=\"alice\", realm=\"camera\", nonce=\"0123456789abcdef\", "
+	snprintf(authz, sizeof authz, "Digest username=\"alice\", realm=\"" RTSP_REALM "\", nonce=\"0123456789abcdef\", "
 		 "uri=\"rtsp://cam/\", qop=auth, nc=00000001, cnonce=\"c0ffee\", response=\"%s\"", resp);
 	check("rtspd accepts Digest made from the 64-character password",
 	      auth_check(authz, "DESCRIBE", "0123456789abcdef", who, sizeof who) && !strcmp(who, "alice"));
-	snprintf(tmp, sizeof tmp, "alice:camera:%.63s", P64);           /* the stock firmware's sin */
+	snprintf(tmp, sizeof tmp, "alice:" RTSP_REALM ":%.63s", P64);           /* the stock firmware's sin */
 	md5_hex(tmp, strlen(tmp), ha1);
 	snprintf(tmp, sizeof tmp, "%s:0123456789abcdef:00000001:c0ffee:auth:%s", ha1, ha2);
 	md5_hex(tmp, strlen(tmp), resp);
-	snprintf(authz, sizeof authz, "Digest username=\"alice\", realm=\"camera\", nonce=\"0123456789abcdef\", "
+	snprintf(authz, sizeof authz, "Digest username=\"alice\", realm=\"" RTSP_REALM "\", nonce=\"0123456789abcdef\", "
 		 "uri=\"rtsp://cam/\", qop=auth, nc=00000001, cnonce=\"c0ffee\", response=\"%s\"", resp);
 	check("... and refuses the password cut to 63", !auth_check(authz, "DESCRIBE", "0123456789abcdef", who, sizeof who));
 	check("passwd with CRLF", run_cc(P64 "\r\n", out, sizeof out, "user", "passwd", "alice", NULL) == 0);
@@ -803,7 +815,7 @@ static void test_ntp_copy(void)
 	snprintf(hd, sizeof hd, "%s/ht", tdir);
 	spit(ul, "admin:admin:Correct-Horse-1\n");
 	chmod(ul, 0600);
-	check("htdigest as a user: ours, 0600", run_cc(NULL, out, sizeof out, "htdigest", "camera", hd, NULL) == 0 &&
+	check("htdigest as a user: ours, 0600", run_cc(NULL, out, sizeof out, "htdigest", RTSP_REALM, hd, NULL) == 0 &&
 	      !stat(hd, &st) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0600);
 	unlink(hd);
 	unlink(ul);

@@ -31,7 +31,8 @@ else
 	camcfg claimed 2>/dev/null ||
 		logger -t cam-config "not claimed yet: open http://<camera>/setup within 30 minutes of power-on"
 fi
-# rtspd's Digest file (hashes only) is derived from the users at every boot. /run/cam comes from
+# rtspd's Digest file (hashes only) is derived from the users at every boot, with rtspd's own realm:
+# camcfg refuses the web UI's "camera", so these hashes can't log in to camhttpd (#212). /run/cam comes from
 # rtspd-prep (rtspd:camctl 2750; camcfg gives the file to rtspd, 0600); without it, root only.
 [ -d /run/cam ] || { mkdir -p /run/cam && chmod 700 /run/cam; }
-camcfg htdigest camera /run/cam/rtspd.htdigest || rm -f /run/cam/rtspd.htdigest
+camcfg htdigest camera-rtsp /run/cam/rtspd.htdigest || rm -f /run/cam/rtspd.htdigest

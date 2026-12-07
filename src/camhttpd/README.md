@@ -418,13 +418,22 @@ plain HTTP over a UNIX socket. camhttpd's side:
     has passed where it was before (the old time, or the mark): for as long as the step was, which
     for ntpc is usually seconds. HTTP Digest works throughout, and a refused token gets the 401
     with a Digest challenge. A clock that once ran far ahead (say a bad NTP answer) keeps
-    UsernameToken refused until real time catches up, across reboots too; to undo that, delete
-    `time-floor` over SSH and restart camhttpd;
+    UsernameToken refused until camhttpd restarts (a reboot from the web UI does it; Digest works
+    meanwhile). It no longer lasts across the restart (#216): while the clock is more than a day
+    behind the mark, `time-floor` keeps the latest of the clock's time, the `Created` of the newest
+    token accepted since the start and the floor read at the start, not the mark, and is written
+    down to that if it already held the mark. Only if camhttpd also *started* with the far mark on
+    file (it restarted while the clock was still ahead) does the old remedy apply: delete
+    `time-floor` over SSH and restart camhttpd. ntpc holds a first answer that is over 2 years
+    past the firmware's date until a second one agrees, so a single spoofed answer years ahead
+    doesn't set the clock at all;
   - a wrong password gets HTTP 400 `ter:NotAuthorized`. A token refused for any other reason
     (clock, window, replay, PasswordText) gets 401 with a Digest challenge and the same fault body,
     so a client can fall back to HTTP Digest.
 - **HTTP Digest** (RFC 7616, MD5, `qop=auth` required), from the plaintext users file:
-  - realm `camera`, the same as rtspd;
+  - realm `camera`. rtspd's is `camera-rtsp` (#212): an HA1 is all a Digest login needs, so the
+    hashes camcfg gives rtspd (`/run/cam/rtspd.htdigest`) must not work here; camcfg refuses to
+    write that file with realm `camera`;
   - nonces need no state: time (plus a per-boot random offset, so they don't show the uptime), a
     counter and a SHA-1 keyed with a boot-random secret;
   - a nonce stays fresh for 300 s, then the reply says `stale=true`;
@@ -769,13 +778,16 @@ file to it, shows its verdict and starts it.
 - **Deleted on:** a lost connection or timeout mid-body, a write error (507), camupdate's refusal,
   a check that takes over 60 s (killed), Discard, a new upload, 15 minutes without Install, an
   install that ends without a reboot, and a restart of camhttpd.
-- **Check:** `camupdate --check /run/fw/upload.camfw` (fork/exec of `/usr/sbin/camupdate`, a fixed
+- **Check:** `camupdate --check --no-downgrade` on `/run/fw/upload.camfw` (fork/exec of `/usr/sbin/camupdate`, a fixed
   argv, no shell, an environment of `PATH` only, stdout and stderr into a pipe), beside the loop: the
   upload's connection waits, nothing else does. The reply is camupdate's verdict as text:
   - exit 0 with `camupdate: OK: version V for DEV, N bytes, signed by S`: 200, and the file is
     kept;
   - the same with ` (downgrade allowed)`: 422, refused. The owner's decision (2026-10-24): the web UI
-    never installs a package signed to allow a downgrade. `camupdate` over SSH still does;
+    never installs a package signed to allow a downgrade. `camupdate` over SSH still does. The
+    monitor passes `--no-downgrade` on the check and on the install (#217), so `camupdate` itself
+    refuses such a package ("signed to allow a downgrade") even if the worker asked for the
+    install; the worker's own check of this line stays as a second one;
   - anything else: 422 `REFUSED: ` and camupdate's reason (its `REFUSED:` line, or "camupdate
     isn't installed", "took longer than 60 s", "answer wasn't understood"); the file is deleted and
     the System page says why (escaped).
@@ -993,8 +1005,8 @@ monitor's checks.
 | `settime` | seconds, microseconds | admin | `settimeofday`, then the replay floor |
 | `reboot` | | admin | the floor saved, `sync`, `reboot` |
 | `upd-begin` | | admin | pins the upload's grant for its one `upd-check` |
-| `upd-check` | | admin, the pinned grant | opens `/run/fw/upload.camfw` (`O_NOFOLLOW`, `O_NONBLOCK`; a regular file, one link, 1 byte to 5 MiB), runs `camupdate --check -` on it from a runner; passes a socket on which the verdict comes as one record |
-| `upd-install` | | admin | the same open; `camupdate -` detached (double fork, setsid), its output to `install.log` (given to the worker's uid); passes the read end of a pipe only camupdate holds |
+| `upd-check` | | admin, the pinned grant | opens `/run/fw/upload.camfw` (`O_NOFOLLOW`, `O_NONBLOCK`; a regular file, one link, 1 byte to 5 MiB), runs `camupdate --check --no-downgrade -` on it from a runner; passes a socket on which the verdict comes as one record |
+| `upd-install` | | admin | the same open; `camupdate --no-downgrade -` detached (double fork, setsid), its output to `install.log` (given to the worker's uid); passes the read end of a pipe only camupdate holds |
 | `claim` | address, name, password, key line | none | no admin yet, the 30-minute window, its own rate (10 a minute): `camcfg claim` |
 | `recover` | address, name, code, password | none | the lockout, the window, an admin to recover, its rate: `camcfg recover`; a wrong code counts as a failed login |
 | `bk-export` | passphrase | admin | `camcfg backup export` with its stdout into a file with no name (`O_TMPFILE` in `/run`, else `mkstemp` and unlink): passes that fd, at its start |

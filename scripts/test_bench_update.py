@@ -278,8 +278,8 @@ class BenchUpdate(unittest.TestCase):
     def test_no_archive(self):
         r = self.run_bench("--no-archive", "main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"not archived (--no-archive). Later: cd {self.bench} && ARCHIVE_REPO={AR.REPO} "
-                      "scripts/archive-release.sh 20990101.5", r.stdout)
+        self.assertIn(f"not archived (--no-archive). Later: CAM_TREE={self.bench} ARCHIVE_REPO={AR.REPO} "
+                      f"{self.root}/scripts/archive-release.sh 20990101.5", r.stdout)
         self.assertEqual(self.gh.gh_calls(""), [])
 
     def test_failed_archive_stops_before_install(self):
@@ -287,7 +287,7 @@ class BenchUpdate(unittest.TestCase):
         r = self.run_bench("--install", "main", answers="y\ny\n")
         self.assertEqual(r.returncode, 1)
         self.assertIn("archiving 20990101.5 failed", r.stderr)
-        retry = f"cd {self.bench} && ARCHIVE_REPO={AR.REPO} scripts/archive-release.sh 20990101.5"
+        retry = f"CAM_TREE={self.bench} ARCHIVE_REPO={AR.REPO} {self.root}/scripts/archive-release.sh 20990101.5"
         self.assertIn(retry, r.stderr)
         self.assertEqual([l for l in self.calls("camupdate")], [])
         self.assertEqual((self.cam("cam1"), self.cam("cam2")), ("20990101.4", "20990101.2"))
@@ -295,6 +295,28 @@ class BenchUpdate(unittest.TestCase):
         r = subprocess.run(["bash", "-c", retry], env=self.gh.env(), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sorted(self.gh.release("v20990101.5")["assets"]), sorted(AR.NAMES("20990101.5")))
+
+    def test_branch_scripts_not_run_on_the_host(self):
+        """#215: a branch's own make-update.sh and archive-release.sh are never run: signing (and, for
+        main, archiving) use the owner's checkout's copies on the bench tree."""
+        mark = os.path.join(self.t, "branch-script-ran")
+        evil = f"#!/usr/bin/env bash\necho \"$0\" >> {mark}\nexit 0\n"
+        for br in ("feat", "main"):                               # in the origin itself, main last
+            sh("git", "-C", self.up, "checkout", "-q", br)
+            for s in ("make-update.sh", "archive-release.sh"):
+                self.write(os.path.join(self.up, "scripts", s), evil)
+            sh(*self.git, "-C", self.up, "commit", "-q", "-am", "scripts changed on " + br)
+        r = self.run_bench("feat")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(mark), "the branch's script ran")
+        self.assertIn("exit 0", self.read(os.path.join(self.bench, "scripts", "make-update.sh")))
+        pkg = os.path.join(self.bench, "build", "update", "20990101.5.camfw")
+        self.assertTrue(os.path.getsize(pkg) > 4096)             # the real make-update.sh's package
+        # main, with the archive step: still the checkout's archive-release.sh (the stub gh saw it)
+        r = self.run_bench("--version", "20990101.6", "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(mark), "the branch's script ran")
+        self.assertIn("archived 20990101.6", r.stdout)
 
     def test_bad_args(self):
         self.assertEqual(self.run_bench("--version", "1.2").returncode, 2)

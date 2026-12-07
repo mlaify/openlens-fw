@@ -53,8 +53,9 @@ match), check the renew conditions, bind every port, `drop_to(USER)` with no cap
 Exit codes: 0 on SIGTERM/SIGINT, 1 on a configuration or start-up error, and 3 for **renew and
 restart me** (camtls-run then runs `camcfg tls renew` and starts camtls again). camtls exits 3
 when eth0's IPv4 differs from the certificate's IP SAN (at start and every 60 s; no address on
-eth0 yet is not a reason), or when the certificate ends within 30 days (at start and hourly; not
-while the clock is unset, before BUILD_EPOCH).
+eth0 yet is not a reason), or when the certificate ends within 30 days or isn't valid yet (the
+clock is before its notBefore: it was made while the clock was ahead, #216), both at start and
+hourly; not while the clock is unset, before BUILD_EPOCH.
 
 ## TLS
 - TLS 1.2 and 1.3 only.

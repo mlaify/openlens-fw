@@ -17,6 +17,7 @@
 #      and a release build-rootfs.sh (never --bench: no accounts or keys inside, RESUME §6.3);
 #   5. sign with make-update.sh (PIN and touch), giving build/update/VERSION.camfw in BENCH_DIR;
 #      a build of main is a release: scripts/archive-release.sh then tags it vVERSION (signed) and
+#      (both scripts are this checkout's, run on BENCH_DIR with CAM_TREE: never the branch's, #215)
 #      puts it on the dev repo's GitHub Releases, before any install (--no-archive skips that; a
 #      failed archive stops here and says how to run it again);
 #   6. with --install: one camera at a time, camupdate --check, ask, install, then wait up to
@@ -144,8 +145,10 @@ fi
 	-e FW_VERSION="$VERSION" ubuntu:24.04 bash scripts/build-rootfs.sh
 grep -q '^image: release' build/rootfs/BUILD-INFO.txt || { echo "build/rootfs/BUILD-INFO.txt doesn't say release" >&2; exit 1; }
 
-# 5. sign
-scripts/make-update.sh "$SIGN_KEY"
+# 5. sign: with this checkout's make-update.sh, not the branch's (#215). What runs on this machine
+# at the PIN and touch is code the owner pulled, never a pushed branch's; the branch's own code
+# only ran inside the build containers above.
+CAM_TREE=$BENCH_DIR "$ROOT/scripts/make-update.sh" "$SIGN_KEY"
 PKG=$BENCH_DIR/build/update/$VERSION.camfw
 [ -f "$PKG" ] || { echo "make-update.sh didn't write $PKG" >&2; exit 1; }
 printf 'version=%s\nbranch=%s\ncommit=%s\nbuilt=%s\n' "$VERSION" "$BRANCH" "$SHA" \
@@ -153,14 +156,14 @@ printf 'version=%s\nbranch=%s\ncommit=%s\nbuilt=%s\n' "$VERSION" "$BRANCH" "$SHA
 cp build/rootfs/BUILD-INFO.txt "build/update/$VERSION.build-info.txt"
 
 # 5b. a build of main is a release: archive it before it goes anywhere
-AGAIN="cd $BENCH_DIR && ${ARCHIVE_REPO:+ARCHIVE_REPO=$ARCHIVE_REPO }scripts/archive-release.sh $VERSION"
+AGAIN="CAM_TREE=$BENCH_DIR ${ARCHIVE_REPO:+ARCHIVE_REPO=$ARCHIVE_REPO }$ROOT/scripts/archive-release.sh $VERSION"
 if [ "$BRANCH" != main ]; then
 	echo "not archived: only builds of main are releases"
 elif [ "$ARCHIVE" = 0 ]; then
 	echo "not archived (--no-archive). Later: $AGAIN"
 else
-	[ -f scripts/archive-release.sh ] || { echo "origin/main has no scripts/archive-release.sh: use --no-archive" >&2; exit 1; }
-	ARCHIVE_REPO=$ARCHIVE_REPO bash scripts/archive-release.sh "$VERSION" || {
+	# this checkout's script too, for the same reason as make-update.sh
+	CAM_TREE=$BENCH_DIR ARCHIVE_REPO=$ARCHIVE_REPO bash "$ROOT/scripts/archive-release.sh" "$VERSION" || {
 		echo "archiving $VERSION failed (the package is built: $PKG). Run it again with:" >&2
 		echo "  $AGAIN" >&2
 		exit 1

@@ -164,6 +164,7 @@ struct client {
 	uint32_t assrc;
 	char nonce[33];                    /* Digest nonce, fresh per connection */
 	int authed, auth_fails;
+	char user[64], ha1[33];            /* authed: who, and the HA1 it was checked against (#213) */
 	int tls;                           /* through camtls (RTSPS): ip is the PROXY line's client */
 	struct in_addr local;              /* tls: the camera's address and port the client reached */
 	uint16_t lport;                    /* (the PROXY line's), for the SDP and Content-Base */
@@ -422,7 +423,10 @@ static void handle_request(struct client *c, char *req)
 		hdr(req, "Authorization", authz, sizeof authz);
 		int blocked = *authz && auth_blocked(c->ip, now);
 		if (*authz && !blocked && auth_check(authz, method, c->nonce, who, sizeof who)) {
+			const char *h = auth_ha1(who);     /* there: auth_check just used it */
 			c->authed = 1;
+			snprintf(c->user, sizeof c->user, "%s", who);
+			snprintf(c->ha1, sizeof c->ha1, "%s", h ? h : "");
 			auth_good(c->ip, now);
 			LOG("client %s authenticated as %s\n", c->peer, who);
 		} else {
@@ -879,6 +883,23 @@ static int users_load(const char *path)
 	return 0;
 }
 
+/* After a reload (#213): a connection that logged in as a user who is gone, or whose password
+ * changed, is closed at once, playing or not; the others go on. Without this a deleted user's
+ * open stream (and backchannel) ran on until the connection dropped. Returns how many it closed. */
+static int clients_recheck(void)
+{
+	int n = 0;
+	for (int i = 0; i < MAX_CLIENTS; i++) {
+		struct client *c = &clients[i];
+		if (c->fd < 0 || !c->authed) continue;
+		const char *h = auth_ha1(c->user);
+		if (h && !strcmp(h, c->ha1)) continue;
+		client_close(c, h ? "its user's password changed" : "its user was removed");
+		n++;
+	}
+	return n;
+}
+
 static int img_key(const char *k)
 {
 	for (int i = 0; i < MI_IMG_COUNT; i++)
@@ -1197,7 +1218,8 @@ static void ctl_line(char *line, char *out, size_t cap)
 		else if (users_load(htdigest_path)) snprintf(out, cap, "err %s unusable, kept old users\n",
 							    htdigest_path);
 		else {
-			LOG("control: users reloaded\n");
+			int n = clients_recheck();
+			LOG("control: users reloaded, %d connection%s closed\n", n, n == 1 ? "" : "s");
 			snprintf(out, cap, "ok\n");
 		}
 	} else {

@@ -141,6 +141,8 @@ under a lock. Examples: `camcfg user list`, `echo 'new password' | camcfg user p
 - **Stream settings** (`stream.main.*`, `stream.sub.*`: codec, kbps, fps, gop, size; H.264 at 30 fps by default)
   take effect after `camcfg ctl restart`. See src/README.md.
 - **User changes** regenerate `/run/cam/rtspd.htdigest`, and rtspd reloads it without a restart.
+  On the reload rtspd closes the connections of users who were removed or whose password changed
+  (#213); the others keep playing.
 
 ## Users (Gate 3)
 System users, no password (`*` in shadow, which `scan-credentials.sh` accepts), shell
